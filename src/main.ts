@@ -1,7 +1,7 @@
 import Phaser from "phaser";
 import "./style.css";
 import { GrayboxScene } from "./scene";
-import { GameSocket, type GameContext, type PublicRoom } from "./net";
+import { GameSocket, type GameContext, type GameMode, type PublicRoom } from "./net";
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const element = document.getElementById(id);
@@ -28,6 +28,7 @@ const startBtn = $<HTMLButtonElement>("startBtn");
 const leaveBtn = $<HTMLButtonElement>("leaveBtn");
 const roomHint = $<HTMLDivElement>("roomHint");
 const leaveGameBtn = $<HTMLButtonElement>("leaveGameBtn");
+const netMode = $<HTMLDivElement>("netMode");
 
 const params = new URLSearchParams(window.location.search);
 const autoSolo = params.has("solo");
@@ -38,6 +39,7 @@ let activeGame: Phaser.Game | null = null;
 let currentRoom: PublicRoom | null = null;
 let localIsHost = false;
 let gameStarted = false;
+let activeGameMode: GameMode | null = null;
 let autoJoinAttempted = false;
 
 function setStatus(text: string, kind: "" | "ok" | "error" = ""): void {
@@ -94,10 +96,13 @@ function clearGame(): void {
   }
   leaveGameBtn.hidden = true;
   gameStarted = false;
+  activeGameMode = null;
+  netMode.hidden = true;
 }
 
 function startGame(context: GameContext): void {
   clearGame();
+  activeGameMode = context.mode;
   lobby.hidden = true;
   leaveGameBtn.hidden = context.mode === "solo";
   (window as unknown as { __hookContext?: GameContext }).__hookContext = context;
@@ -256,6 +261,17 @@ function connectSocket(): void {
   });
 }
 
+function updateNetModeUi(): void {
+  if (!gameStarted || !socket || activeGameMode === null || activeGameMode === "solo") {
+    netMode.hidden = true;
+    return;
+  }
+  const transport = socket.transport;
+  netMode.hidden = false;
+  netMode.textContent = transport === "p2p" ? "P2P 直连" : "云端中继";
+  netMode.dataset.mode = transport;
+}
+
 function bindUi(): void {
   roomCodeInput.addEventListener("input", () => {
     roomCodeInput.value = roomCodeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
@@ -315,4 +331,5 @@ if (autoSolo) {
   bindUi();
   updateLobbyUi();
   connectSocket();
+  window.setInterval(updateNetModeUi, 500);
 }

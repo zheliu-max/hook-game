@@ -307,6 +307,26 @@ body {
   color: #dff7f4;
 }
 
+.net-mode {
+  position: fixed;
+  left: 14px;
+  bottom: 14px;
+  z-index: 15;
+  padding: 4px 10px;
+  border: 1px solid rgba(79, 163, 174, 0.45);
+  border-radius: 999px;
+  background: rgba(7, 16, 28, 0.82);
+  color: #ffd166;
+  font-size: 11px;
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+.net-mode[data-mode="p2p"] {
+  color: #7fe3a1;
+  border-color: rgba(127, 227, 161, 0.55);
+}
+
 @media (max-width: 560px) {
   .lobby {
     padding: 14px;
