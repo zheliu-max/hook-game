@@ -228,6 +228,7 @@ function connectSocket(): void {
 
   socket.on("startGame", () => {
     if (!currentRoom || gameStarted) return;
+    socket?.beginPeer(localIsHost);
     updateLobbyUi();
     startGame({
       mode: localIsHost ? "host" : "guest",

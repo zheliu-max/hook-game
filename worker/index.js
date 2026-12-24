@@ -104,6 +104,9 @@ export class RoomHub extends DurableObject {
         case "guestResetRequest":
           await this.handleGuestResetRequest(ws);
           break;
+        case "rtcSignal":
+          await this.handleRtcSignal(ws, msg.data);
+          break;
         default:
           response = { ok: false, error: "未知事件" };
       }
@@ -212,6 +215,18 @@ export class RoomHub extends DurableObject {
     if (!room || room.guestId !== att.id) return;
     const host = this.findSocket(room.hostId);
     if (host) this.sendEvent(host, "guestResetRequest", null);
+  }
+
+  async handleRtcSignal(ws, signal) {
+    const att = this.attachment(ws);
+    const room = att.room ? this.rooms.get(att.room) : null;
+    if (!room || !room.started || !room.guestId) return;
+    let peerId = null;
+    if (room.hostId === att.id) peerId = room.guestId;
+    else if (room.guestId === att.id) peerId = room.hostId;
+    if (!peerId) return;
+    const peer = this.findSocket(peerId);
+    if (peer) this.sendEvent(peer, "rtcSignal", signal);
   }
 
   async removeFromRoom(ws, reason) {

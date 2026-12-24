@@ -104,6 +104,7 @@ const MELEE_ANIM = 0.16;
 const HOOK_PREDICTION_TIMEOUT = 2.5;
 const SNAPSHOT_INTERVAL = 1 / 30;
 const REMOTE_INTERPOLATION_DELAY_MS = 120;
+const REMOTE_RELAY_INTERPOLATION_DELAY_MS = 250;
 const SNAPSHOT_BUFFER_MS = 1000;
 
 interface SnapshotPositions {
@@ -519,11 +520,11 @@ export class GrayboxScene extends Phaser.Scene {
       });
     } else {
       const onSnapshot = (snapshot: GameSnapshot) => {
+        if (!this.queueSnapshot(snapshot)) return;
         if (Number.isFinite(snapshot.lastGuestActionSeq)) {
           this.lastGuestActionSeq = snapshot.lastGuestActionSeq;
         }
         this.playGuestSnapshotEffects(snapshot);
-        this.queueSnapshot(snapshot);
         this.latestSnapshot = snapshot;
       };
       socket.on("snapshot", onSnapshot);
@@ -599,10 +600,17 @@ export class GrayboxScene extends Phaser.Scene {
     }
   }
 
-  private queueSnapshot(snapshot: GameSnapshot): void {
+  private queueSnapshot(snapshot: GameSnapshot): boolean {
     const last = this.snapshotBuffer[this.snapshotBuffer.length - 1];
-    if (last && last.snapshot.roundId !== snapshot.roundId) {
-      this.snapshotBuffer = [];
+    if (last) {
+      if (snapshot.roundId < last.snapshot.roundId) return false;
+      if (snapshot.roundId > last.snapshot.roundId) {
+        this.snapshotBuffer = [];
+      } else if (snapshot.t <= last.snapshot.t) {
+        // State snapshots use a partially reliable channel. A late frame from
+        // before a newer one must not roll the guest's simulated state back.
+        return false;
+      }
     }
     const now = performance.now();
     this.snapshotBuffer.push({ receivedAt: now, snapshot });
@@ -612,6 +620,7 @@ export class GrayboxScene extends Phaser.Scene {
     ) {
       this.snapshotBuffer.shift();
     }
+    return true;
   }
 
   /**
@@ -623,7 +632,9 @@ export class GrayboxScene extends Phaser.Scene {
     const buffer = this.snapshotBuffer;
     if (buffer.length === 0) return null;
 
-    const renderAt = performance.now() - REMOTE_INTERPOLATION_DELAY_MS;
+    const isPeer = this.context.socket?.transport === "p2p";
+    const delay = isPeer ? REMOTE_INTERPOLATION_DELAY_MS : REMOTE_RELAY_INTERPOLATION_DELAY_MS;
+    const renderAt = performance.now() - delay;
     if (buffer.length === 1 || renderAt <= buffer[0].receivedAt) {
       return positionsFromSnapshot(buffer[0].snapshot);
     }
@@ -2540,6 +2551,7 @@ export class GrayboxScene extends Phaser.Scene {
       hookState: local.hookState,
       enemyBiteWindup: local.enemyBiteWindup,
       pointer: this.getPointerWorld(),
+      transport: this.context.socket?.transport ?? "none",
       player: {
         x: local.x,
         y: local.y,

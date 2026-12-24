@@ -2,6 +2,17 @@ export type GameMode = "solo" | "host" | "guest";
 
 type GameSocketHandler = (data: any) => void;
 
+const ICE_SERVERS: RTCIceServer[] = [
+  {
+    urls: [
+      "stun:stun.cloudflare.com:3478",
+      "stun:stun.qq.com:3478",
+      "stun:stun.miwifi.com:3478",
+      "stun:stun.l.google.com:19302",
+    ],
+  },
+];
+
 /**
  * Socket.IO-shaped client over a single WebSocket connection.
  * The server groups connections into rooms and relays the exact same events
@@ -20,8 +31,21 @@ export class GameSocket {
   private connectionAttempts = 0;
   private closed = false;
 
+  private peer: RTCPeerConnection | null = null;
+  private stateChannel: RTCDataChannel | null = null;
+  private inputChannel: RTCDataChannel | null = null;
+  private peerRole: "host" | "guest" | null = null;
+  private pendingCandidates: RTCIceCandidateInit[] = [];
+
   constructor() {
     this.connectTimer = window.setTimeout(() => this.connect(), 0);
+  }
+
+  /** "p2p" once both WebRTC game channels are open; otherwise the relay is used. */
+  get transport(): "p2p" | "relay" {
+    return this.stateChannel?.readyState === "open" && this.inputChannel?.readyState === "open"
+      ? "p2p"
+      : "relay";
   }
 
   on(event: string, handler: GameSocketHandler): this {
@@ -45,6 +69,7 @@ export class GameSocket {
       ack = args.pop() as (data: any) => void;
     }
     const data = args.length === 0 ? null : args.length === 1 ? args[0] : args;
+    if (event === "leaveRoom") this.closePeer();
     const socket = this.ws;
     if (!this.connected || !socket || socket.readyState !== WebSocket.OPEN) {
       if (ack) window.setTimeout(() => ack({ ok: false, error: "尚未连接房间服务器" }), 0);
@@ -52,6 +77,7 @@ export class GameSocket {
     }
 
     const ackId = ack ? ++this.ackSeq : null;
+    if (ackId === null && this.routeViaPeer(event, data)) return this;
     if (ack && ackId !== null) {
       const timer = window.setTimeout(() => {
         const pending = this.pending.get(ackId);
@@ -71,10 +97,219 @@ export class GameSocket {
     if (this.connectTimer !== null) window.clearTimeout(this.connectTimer);
     if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
     this.failPendingAcks();
+    this.closePeer();
     this.ws?.close();
     this.ws = null;
     this.connected = false;
     this.id = null;
+  }
+
+  /**
+   * Start (host) or prepare (guest) the direct WebRTC game channel. Signaling
+   * still uses the room WebSocket; game events use WebRTC once both channels
+   * are open and fall back to the relay if they close.
+   */
+  beginPeer(isHost: boolean): void {
+    if (typeof RTCPeerConnection === "undefined") return;
+    const role = isHost ? "host" : "guest";
+    if (this.peer && this.peerRole === role) return;
+    if (this.peer) this.closePeer();
+    this.peerRole = role;
+    const peer = this.ensurePeer();
+    if (!isHost) return;
+
+    try {
+      const state = peer.createDataChannel("state", { ordered: false, maxRetransmits: 0 });
+      const input = peer.createDataChannel("input", { ordered: true });
+      this.attachStateChannel(state);
+      this.attachInputChannel(input);
+    } catch {
+      return;
+    }
+
+    void peer
+      .createOffer()
+      .then((offer) => peer.setLocalDescription(offer))
+      .then(() => {
+        if (this.peer === peer && peer.localDescription) {
+          this.sendRtcSignal({ kind: "offer", sdp: peer.localDescription });
+        }
+      })
+      .catch(() => {});
+  }
+
+  private ensurePeer(): RTCPeerConnection {
+    if (this.peer) return this.peer;
+    const peer = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    this.peer = peer;
+
+    peer.onicecandidate = (event) => {
+      if (!event.candidate) return;
+      try {
+        this.sendRtcSignal({ kind: "ice", candidate: event.candidate.toJSON() });
+      } catch {
+        // Ignore candidates that cannot be serialized; another candidate may still work.
+      }
+    };
+    peer.ondatachannel = (event) => {
+      if (event.channel.label === "state") this.attachStateChannel(event.channel);
+      else if (event.channel.label === "input") this.attachInputChannel(event.channel);
+    };
+    peer.onconnectionstatechange = () => {
+      if (this.peer === peer && (peer.connectionState === "failed" || peer.connectionState === "closed")) {
+        this.closePeer();
+      }
+    };
+    return peer;
+  }
+
+  private async handleRtcSignal(signal: any): Promise<void> {
+    if (!signal || typeof signal.kind !== "string") return;
+
+    if (signal.kind === "offer") {
+      if (this.peerRole === "host") return;
+      this.peerRole = "guest";
+      const peer = this.ensurePeer();
+      await peer.setRemoteDescription(signal.sdp);
+      await this.flushPendingCandidates();
+      const answer = await peer.createAnswer();
+      await peer.setLocalDescription(answer);
+      if (this.peer === peer && peer.localDescription) {
+        this.sendRtcSignal({ kind: "answer", sdp: peer.localDescription });
+      }
+      return;
+    }
+
+    if (signal.kind === "answer") {
+      if (this.peerRole !== "host" || !this.peer) return;
+      const peer = this.peer;
+      await peer.setRemoteDescription(signal.sdp);
+      await this.flushPendingCandidates();
+      return;
+    }
+
+    if (signal.kind === "ice") {
+      const candidate = signal.candidate as RTCIceCandidateInit | undefined;
+      if (!candidate) return;
+      const peer = this.peer;
+      if (!peer || !peer.remoteDescription) {
+        this.pendingCandidates.push(candidate);
+        return;
+      }
+      await peer.addIceCandidate(candidate).catch(() => {});
+    }
+  }
+
+  private async flushPendingCandidates(): Promise<void> {
+    const peer = this.peer;
+    if (!peer || !peer.remoteDescription) return;
+    const candidates = this.pendingCandidates;
+    this.pendingCandidates = [];
+    for (const candidate of candidates) {
+      await peer.addIceCandidate(candidate).catch(() => {});
+    }
+  }
+
+  private attachStateChannel(channel: RTCDataChannel): void {
+    this.stateChannel = channel;
+    channel.onclose = () => {
+      if (this.stateChannel === channel) this.stateChannel = null;
+    };
+    channel.onerror = () => {
+      if (this.stateChannel === channel) this.stateChannel = null;
+    };
+    channel.onmessage = (event) => {
+      if (this.stateChannel !== channel || this.peerRole !== "guest") return;
+      this.handlePeerMessage(event.data);
+    };
+  }
+
+  private attachInputChannel(channel: RTCDataChannel): void {
+    this.inputChannel = channel;
+    channel.onclose = () => {
+      if (this.inputChannel === channel) this.inputChannel = null;
+    };
+    channel.onerror = () => {
+      if (this.inputChannel === channel) this.inputChannel = null;
+    };
+    channel.onmessage = (event) => {
+      if (this.inputChannel !== channel || this.peerRole !== "host") return;
+      this.handlePeerMessage(event.data);
+    };
+  }
+
+  private handlePeerMessage(data: unknown): void {
+    let message: any;
+    try {
+      message = JSON.parse(String(data));
+    } catch {
+      return;
+    }
+    if (!message || typeof message.event !== "string") return;
+    if (
+      message.event === "snapshot" ||
+      message.event === "guestInput" ||
+      message.event === "guestAction" ||
+      message.event === "guestResetRequest"
+    ) {
+      this.dispatch(message.event, message.data);
+    }
+  }
+
+  private routeViaPeer(event: string, data: unknown): boolean {
+    if (event === "hostSnapshot" && this.stateChannel?.readyState === "open") {
+      return this.sendPeerMessage(this.stateChannel, { event: "snapshot", data });
+    }
+    if (
+      (event === "guestInput" ||
+        event === "guestAction" ||
+        event === "guestResetRequest") &&
+      this.inputChannel?.readyState === "open"
+    ) {
+      return this.sendPeerMessage(this.inputChannel, { event, data });
+    }
+    return false;
+  }
+
+  private sendPeerMessage(channel: RTCDataChannel, message: unknown): boolean {
+    try {
+      channel.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private sendRtcSignal(signal: unknown): void {
+    const socket = this.ws;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: "emit", id: null, event: "rtcSignal", data: signal }));
+  }
+
+  private closePeer(): void {
+    const peer = this.peer;
+    const state = this.stateChannel;
+    const input = this.inputChannel;
+    this.peer = null;
+    this.stateChannel = null;
+    this.inputChannel = null;
+    this.peerRole = null;
+    this.pendingCandidates = [];
+    try {
+      state?.close();
+    } catch {
+      // The channel may already be closed.
+    }
+    try {
+      input?.close();
+    } catch {
+      // The channel may already be closed.
+    }
+    try {
+      peer?.close();
+    } catch {
+      // The connection may already be closed.
+    }
   }
 
   private connect(): void {
@@ -116,6 +351,22 @@ export class GameSocket {
           pending.callback(message.data);
         }
       } else if (message.type === "event" && typeof message.event === "string") {
+        if (message.event === "rtcSignal") {
+          void this.handleRtcSignal(message.data).catch(() => {});
+          return;
+        }
+        if (message.event === "snapshot" && this.stateChannel?.readyState === "open") return;
+        if (
+          (message.event === "guestInput" ||
+            message.event === "guestAction" ||
+            message.event === "guestResetRequest") &&
+          this.inputChannel?.readyState === "open"
+        ) {
+          return;
+        }
+        if (message.event === "roomClosed" || message.event === "peerLeft") {
+          this.closePeer();
+        }
         this.dispatch(message.event, message.data);
       }
     };
@@ -128,6 +379,7 @@ export class GameSocket {
       this.ws = null;
       this.connected = false;
       this.id = null;
+      this.closePeer();
       this.failPendingAcks();
       this.dispatch("disconnect", undefined);
       if (!this.closed) this.scheduleReconnect();
