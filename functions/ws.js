@@ -7,6 +7,6 @@ export async function onRequest(context) {
   if (upgrade.toLowerCase() !== "websocket") {
     return new Response("Expected WebSocket upgrade", { status: 426 });
   }
-  const id = context.env.ROOM_HUB.idFromName("global");
-  return context.env.ROOM_HUB.get(id).fetch(context.request);
+  const id = context.env.ROOM_HUB.idFromName("global-apac-20261224");
+  return context.env.ROOM_HUB.get(id, { locationHint: "apac" }).fetch(context.request);
 }

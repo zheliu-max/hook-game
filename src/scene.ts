@@ -103,6 +103,54 @@ const MELEE_COOLDOWN = 0.42;
 const MELEE_ANIM = 0.16;
 const HOOK_PREDICTION_TIMEOUT = 2.5;
 const SNAPSHOT_INTERVAL = 1 / 30;
+const REMOTE_INTERPOLATION_DELAY_MS = 120;
+const SNAPSHOT_BUFFER_MS = 1000;
+
+interface SnapshotPositions {
+  players: Array<{ x: number; y: number; hookX: number; hookY: number }>;
+  enemy: { x: number; y: number };
+  crate: { x: number; y: number };
+}
+
+interface BufferedSnapshot {
+  receivedAt: number;
+  snapshot: GameSnapshot;
+}
+
+function positionsFromSnapshot(snapshot: GameSnapshot): SnapshotPositions {
+  return {
+    players: snapshot.players.map((player) => ({
+      x: player.x,
+      y: player.y,
+      hookX: player.hookX,
+      hookY: player.hookY,
+    })),
+    enemy: { x: snapshot.enemy.x, y: snapshot.enemy.y },
+    crate: { x: snapshot.crate.x, y: snapshot.crate.y },
+  };
+}
+
+function interpolatePositions(a: GameSnapshot, b: GameSnapshot, t: number): SnapshotPositions {
+  return {
+    players: a.players.map((player, index) => {
+      const next = b.players[index] ?? player;
+      return {
+        x: player.x + (next.x - player.x) * t,
+        y: player.y + (next.y - player.y) * t,
+        hookX: player.hookX + (next.hookX - player.hookX) * t,
+        hookY: player.hookY + (next.hookY - player.hookY) * t,
+      };
+    }),
+    enemy: {
+      x: a.enemy.x + (b.enemy.x - a.enemy.x) * t,
+      y: a.enemy.y + (b.enemy.y - a.enemy.y) * t,
+    },
+    crate: {
+      x: a.crate.x + (b.crate.x - a.crate.x) * t,
+      y: a.crate.y + (b.crate.y - a.crate.y) * t,
+    },
+  };
+}
 
 export class GrayboxScene extends Phaser.Scene {
   private bg!: Phaser.GameObjects.Graphics;
@@ -137,6 +185,7 @@ export class GrayboxScene extends Phaser.Scene {
     pointerHeld: false,
   };
   private latestSnapshot: GameSnapshot | null = null;
+  private snapshotBuffer: BufferedSnapshot[] = [];
   private lastFxSnapshot: GameSnapshot | null = null;
   private roundId = 0;
   private guestActionSeq = 0;
@@ -474,6 +523,7 @@ export class GrayboxScene extends Phaser.Scene {
           this.lastGuestActionSeq = snapshot.lastGuestActionSeq;
         }
         this.playGuestSnapshotEffects(snapshot);
+        this.queueSnapshot(snapshot);
         this.latestSnapshot = snapshot;
       };
       socket.on("snapshot", onSnapshot);
@@ -549,7 +599,58 @@ export class GrayboxScene extends Phaser.Scene {
     }
   }
 
-  private applySnapshot(snapshot: GameSnapshot, dt: number, localInput?: PlayerInput): void {
+  private queueSnapshot(snapshot: GameSnapshot): void {
+    const last = this.snapshotBuffer[this.snapshotBuffer.length - 1];
+    if (last && last.snapshot.roundId !== snapshot.roundId) {
+      this.snapshotBuffer = [];
+    }
+    const now = performance.now();
+    this.snapshotBuffer.push({ receivedAt: now, snapshot });
+    while (
+      this.snapshotBuffer.length > 1 &&
+      this.snapshotBuffer[0].receivedAt < now - SNAPSHOT_BUFFER_MS
+    ) {
+      this.snapshotBuffer.shift();
+    }
+  }
+
+  /**
+   * Guests render remote actors slightly in the past and interpolate between
+   * snapshots. This trades a small amount of latency for smooth 60 fps motion
+   * and avoids the 30 Hz step/jitter that is visible over a WAN connection.
+   */
+  private getInterpolatedRemotePositions(): SnapshotPositions | null {
+    const buffer = this.snapshotBuffer;
+    if (buffer.length === 0) return null;
+
+    const renderAt = performance.now() - REMOTE_INTERPOLATION_DELAY_MS;
+    if (buffer.length === 1 || renderAt <= buffer[0].receivedAt) {
+      return positionsFromSnapshot(buffer[0].snapshot);
+    }
+
+    const last = buffer[buffer.length - 1];
+    if (renderAt >= last.receivedAt) {
+      return positionsFromSnapshot(last.snapshot);
+    }
+
+    for (let index = 1; index < buffer.length; index += 1) {
+      if (renderAt <= buffer[index].receivedAt) {
+        const before = buffer[index - 1];
+        const after = buffer[index];
+        const span = after.receivedAt - before.receivedAt;
+        const alpha = span > 0 ? (renderAt - before.receivedAt) / span : 1;
+        return interpolatePositions(before.snapshot, after.snapshot, alpha);
+      }
+    }
+    return positionsFromSnapshot(last.snapshot);
+  }
+
+  private applySnapshot(
+    snapshot: GameSnapshot,
+    dt: number,
+    localInput?: PlayerInput,
+    remotePositions?: SnapshotPositions | null,
+  ): void {
     const blend = 1 - Math.exp(-22 * dt);
     const roundChanged = snapshot.roundId !== this.roundId;
     this.roundId = snapshot.roundId;
@@ -560,10 +661,13 @@ export class GrayboxScene extends Phaser.Scene {
 
       const previousHp = player.hp;
       const previousDowned = player.downed;
-      const dx = target.x - player.x;
-      const dy = target.y - player.y;
-      const distance = Math.hypot(dx, dy);
       const isLocal = player.index === this.context.localIndex;
+      const remotePosition = isLocal ? undefined : remotePositions?.players[player.index];
+      const positionX = remotePosition?.x ?? target.x;
+      const positionY = remotePosition?.y ?? target.y;
+      const dx = positionX - player.x;
+      const dy = positionY - player.y;
+      const distance = Math.hypot(dx, dy);
 
       if (isLocal) {
         if (
@@ -587,8 +691,11 @@ export class GrayboxScene extends Phaser.Scene {
           player.meleeAnim = 0;
         }
       } else if (roundChanged || distance > 500) {
-        player.x = target.x;
-        player.y = target.y;
+        player.x = positionX;
+        player.y = positionY;
+      } else if (remotePosition) {
+        player.x = positionX;
+        player.y = positionY;
       } else {
         player.x += dx * blend;
         player.y += dy * blend;
@@ -622,8 +729,8 @@ export class GrayboxScene extends Phaser.Scene {
       player.reviveProgress = target.reviveProgress;
       if (!keepHookPrediction) {
         player.hookState = target.hookState;
-        player.hookX = target.hookX;
-        player.hookY = target.hookY;
+        player.hookX = remotePosition?.hookX ?? target.hookX;
+        player.hookY = remotePosition?.hookY ?? target.hookY;
         player.hookTarget =
           target.hookTarget === "enemy"
             ? this.enemy
@@ -643,12 +750,18 @@ export class GrayboxScene extends Phaser.Scene {
     const setObjectPosition = (
       object: GrabObject,
       target: { x: number; y: number; state: ObjectState; alive: boolean },
+      remotePosition?: { x: number; y: number },
     ) => {
-      const dx = target.x - object.x;
-      const dy = target.y - object.y;
+      const positionX = remotePosition?.x ?? target.x;
+      const positionY = remotePosition?.y ?? target.y;
+      const dx = positionX - object.x;
+      const dy = positionY - object.y;
       if (roundChanged || Math.hypot(dx, dy) > 180) {
-        object.x = target.x;
-        object.y = target.y;
+        object.x = positionX;
+        object.y = positionY;
+      } else if (remotePosition) {
+        object.x = positionX;
+        object.y = positionY;
       } else {
         object.x += dx * blend;
         object.y += dy * blend;
@@ -657,10 +770,10 @@ export class GrayboxScene extends Phaser.Scene {
       object.alive = target.alive;
     };
 
-    setObjectPosition(this.enemy, snapshot.enemy);
+    setObjectPosition(this.enemy, snapshot.enemy, remotePositions?.enemy);
     this.enemy.hp = snapshot.enemy.hp;
     this.enemy.maxHp = snapshot.enemy.maxHp;
-    setObjectPosition(this.crate, snapshot.crate);
+    setObjectPosition(this.crate, snapshot.crate, remotePositions?.crate);
 
     this.score = snapshot.score;
     this.rating = snapshot.rating;
@@ -796,7 +909,12 @@ export class GrayboxScene extends Phaser.Scene {
   private updateGuest(dt: number): void {
     const input = this.getLocalInput();
     if (this.latestSnapshot) {
-      this.applySnapshot(this.latestSnapshot, dt, input);
+      this.applySnapshot(
+        this.latestSnapshot,
+        dt,
+        input,
+        this.getInterpolatedRemotePositions(),
+      );
     }
 
     const local = this.localPlayer;
@@ -1230,6 +1348,7 @@ export class GrayboxScene extends Phaser.Scene {
       pointerHeld: false,
     };
     this.latestSnapshot = null;
+    this.snapshotBuffer = [];
     this.lastFxSnapshot = null;
     this.guestHookPredictionActive = false;
     this.snapshotAccumulator = 0;

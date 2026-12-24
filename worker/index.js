@@ -296,8 +296,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/ws") {
-      const id = env.ROOM_HUB.idFromName("global");
-      return env.ROOM_HUB.get(id).fetch(request);
+      const id = env.ROOM_HUB.idFromName("global-apac-20261224");
+      return env.ROOM_HUB.get(id, { locationHint: "apac" }).fetch(request);
     }
     if (url.pathname === "/health") {
       return Response.json({ ok: true, runtime: "cloudflare-workers" });
