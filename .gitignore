@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .vite/
+.wrangler/
+shots/
 *.log
 .secrets/
 .env

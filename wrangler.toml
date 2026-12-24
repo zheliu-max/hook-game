@@ -1,0 +1,9 @@
+name = "hook-game-web"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-12-24"
+account_id = "2a17b2322be82f01a7259c7a27ffac46"
+
+[[durable_objects.bindings]]
+name = "ROOM_HUB"
+class_name = "RoomHub"
+script_name = "hook-game"

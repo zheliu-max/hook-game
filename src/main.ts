@@ -1,8 +1,7 @@
 import Phaser from "phaser";
-import { io, type Socket } from "socket.io-client";
 import "./style.css";
 import { GrayboxScene } from "./scene";
-import type { GameContext, PublicRoom } from "./net";
+import { GameSocket, type GameContext, type PublicRoom } from "./net";
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const element = document.getElementById(id);
@@ -34,7 +33,7 @@ const params = new URLSearchParams(window.location.search);
 const autoSolo = params.has("solo");
 const autoJoinCode = params.get("room");
 
-let socket: Socket | null = null;
+let socket: GameSocket | null = null;
 let activeGame: Phaser.Game | null = null;
 let currentRoom: PublicRoom | null = null;
 let localIsHost = false;
@@ -196,7 +195,7 @@ function joinRoom(code: string): void {
 function connectSocket(): void {
   if (socket) return;
   setStatus("正在连接房间服务器…");
-  socket = io();
+  socket = new GameSocket();
 
   socket.on("connect", () => {
     setStatus("已连接房间服务器。", "ok");

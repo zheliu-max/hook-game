@@ -1,0 +1,13 @@
+name = "hook-game"
+main = "index.js"
+compatibility_date = "2026-12-24"
+account_id = "2a17b2322be82f01a7259c7a27ffac46"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "ROOM_HUB"
+class_name = "RoomHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomHub"]
