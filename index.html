@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>钩住！— 2 人合作 PVE</title>
+  </head>
+  <body>
+    <div id="game"></div>
+    <button id="leaveGameBtn" class="leave-game" hidden>退出房间</button>
+
+    <div id="lobby" class="lobby">
+      <div class="lobby-panel">
+        <div class="lobby-kicker">SCRAP YARD CO-OP · v0.5.2</div>
+        <h1>钩住！</h1>
+        <p class="lobby-sub">2 人合作 PVE · 30 秒联机切片</p>
+
+        <div id="soloRow" class="lobby-solo-row">
+          <button id="soloBtn" class="btn btn-ghost">先玩 30 秒练习</button>
+        </div>
+
+        <div id="lobbyDivider" class="lobby-divider"><span>或者，和朋友用房间码一起玩</span></div>
+
+        <div id="lobbyOnline" class="lobby-online">
+          <button id="createBtn" class="btn btn-primary" disabled>创建房间</button>
+          <div class="join-row">
+            <input id="roomCodeInput" class="code-input" type="text" maxlength="5" autocomplete="off" placeholder="输入房间码" />
+            <button id="joinBtn" class="btn" disabled>加入房间</button>
+          </div>
+        </div>
+
+        <div id="roomPanel" class="room-panel" hidden>
+          <div class="room-code-line">
+            <span>房间码</span>
+            <strong id="roomCode">-----</strong>
+            <span id="roomRole" class="role-badge">主机</span>
+          </div>
+          <div class="room-players">
+            <div class="room-player"><i class="dot dot-p1"></i><span>P1 主机</span><b id="hostState">等待</b></div>
+            <div class="room-player"><i class="dot dot-p2"></i><span>P2 访客</span><b id="guestState">等待</b></div>
+          </div>
+          <div class="room-actions">
+            <button id="copyBtn" class="btn">复制邀请链接</button>
+            <button id="startBtn" class="btn btn-primary">开始游戏</button>
+            <button id="leaveBtn" class="btn btn-ghost">离开房间</button>
+          </div>
+          <div id="roomHint" class="room-hint"></div>
+        </div>
+
+        <div id="lobbyStatus" class="lobby-status">正在连接房间服务器…</div>
+        <p class="lobby-footnote">
+          2 人合作 · 友伤关闭 · 倒地后按住 <kbd>E</kbd> 救起队友<br />
+          每人使用自己电脑的 WASD + 鼠标。
+        </p>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
