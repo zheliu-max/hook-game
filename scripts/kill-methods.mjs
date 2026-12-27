@@ -7,7 +7,7 @@ const browser = await chromium.launch({
   args: ["--use-angle=swiftshader"],
 });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
-await page.goto("http://127.0.0.1:3000/?solo=1", { waitUntil: "domcontentloaded" });
+await page.goto(process.env.GAME_URL ?? "http://127.0.0.1:3000/?solo=1", { waitUntil: "domcontentloaded" });
 await page.waitForFunction(() => typeof window.__hookDebug === "function");
 await page.waitForTimeout(400);
 const box = await page.locator("canvas").boundingBox();

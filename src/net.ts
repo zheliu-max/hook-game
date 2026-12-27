@@ -1,4 +1,5 @@
 export type GameMode = "solo" | "host" | "guest";
+export type WeaponId = "crowbar" | "fork" | "nailgun" | "netgun";
 
 type GameSocketHandler = (data: any) => void;
 
@@ -480,12 +481,20 @@ export interface PlayerInput {
   roundId: number;
   reviveHeld: boolean;
   pointerHeld: boolean;
+  weapon?: WeaponId;
 }
 
-export type GuestActionType = "pointerDown" | "pointerUp" | "dash" | "melee";
+export type GuestActionType =
+  | "pointerDown"
+  | "pointerUp"
+  | "dash"
+  | "melee"
+  | "reload"
+  | "switchWeapon";
 
 export interface GuestAction {
   type: GuestActionType;
+  weapon?: WeaponId;
   aimAngle?: number;
   targetX?: number;
   targetY?: number;
@@ -493,9 +502,10 @@ export interface GuestAction {
   originY?: number;
   roundId?: number;
   seq?: number;
+  perfectRelease?: boolean;
 }
 
-export type SnapshotHookTarget = "enemy" | "crate" | null;
+export type SnapshotHookTarget = "enemy" | "crate" | "anchor" | null;
 
 export interface SnapshotPlayer {
   x: number;
@@ -512,6 +522,9 @@ export interface SnapshotPlayer {
   meleeAnim: number;
   meleeAngle: number;
   enemyBiteWindup: number;
+  weapon: WeaponId;
+  ammo: number;
+  reloadTimer: number;
 }
 
 export interface SnapshotObject {
@@ -524,6 +537,7 @@ export interface SnapshotObject {
 export interface SnapshotEnemy extends SnapshotObject {
   hp: number;
   maxHp: number;
+  rootTime: number;
 }
 
 export interface SnapshotCrate extends SnapshotObject {}
@@ -544,4 +558,5 @@ export interface GameSnapshot {
   hookHits: number;
   kills: number;
   hitsTaken: number;
+  perfectThrows: number;
 }

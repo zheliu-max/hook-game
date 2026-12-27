@@ -7,6 +7,7 @@ import type {
   PlayerInput,
   SnapshotHookTarget,
   SnapshotPlayer,
+  WeaponId,
 } from "./net";
 
 const WIDTH = 1280;
@@ -27,6 +28,14 @@ const ENEMY_BITE_WINDUP = 0.4;
 const WALL_DAMAGE_SPEED = 520;
 const WALL_KILL_SPEED = 1000;
 const CRATE_RADIUS = 19;
+const ANCHOR_POS = { x: 238, y: 168 };
+const ANCHOR_RADIUS = 28;
+const ANCHOR_PULL_SPEED = 760;
+const ANCHOR_STOP_DISTANCE = 34;
+const REEL_READY_DISTANCE = 58;
+const PERFECT_WINDOW = 0.15;
+const PERFECT_RELEASE_BONUS = 15;
+const THROW_PERFECT_MULTIPLIER = 1.25;
 
 // 2.5D presentation: the gameplay plane stays 2D, but is drawn as a tilted trapezoid.
 const VIEW_TOP_Y = 134;
@@ -40,8 +49,82 @@ const FONT = '"Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif';
 
 type HookState = "idle" | "flying" | "attached" | "returning";
 type ObjectState = "free" | "attached" | "thrown" | "recycled";
-type ObjectKind = "enemy" | "crate";
-type KillMethod = "furnace" | "wall" | "melee";
+type ObjectKind = "enemy" | "crate" | "anchor";
+type KillMethod = "furnace" | "wall" | "melee" | "nail";
+
+interface WeaponDefinition {
+  id: WeaponId;
+  name: string;
+  range: number;
+  coneDeg: number;
+  damage: number;
+  knockback: number;
+  cooldown: number;
+  melee: boolean;
+  maxAmmo: number;
+  reloadTime: number;
+  rootTime: number;
+}
+
+const WEAPON_ORDER: WeaponId[] = ["crowbar", "fork", "nailgun", "netgun"];
+const WEAPON_DEFS: Record<WeaponId, WeaponDefinition> = {
+  crowbar: {
+    id: "crowbar",
+    name: "撬棍",
+    range: 65,
+    coneDeg: 58,
+    damage: 1,
+    knockback: 520,
+    cooldown: 0.38,
+    melee: true,
+    maxAmmo: 0,
+    reloadTime: 0,
+    rootTime: 0,
+  },
+  fork: {
+    id: "fork",
+    name: "长柄叉",
+    range: 128,
+    coneDeg: 58,
+    damage: 1,
+    knockback: 800,
+    cooldown: 0.58,
+    melee: true,
+    maxAmmo: 0,
+    reloadTime: 0,
+    rootTime: 0,
+  },
+  nailgun: {
+    id: "nailgun",
+    name: "射钉枪",
+    range: 320,
+    coneDeg: 12,
+    damage: 1,
+    knockback: 160,
+    cooldown: 0.5,
+    melee: false,
+    maxAmmo: 6,
+    reloadTime: 1.2,
+    rootTime: 0,
+  },
+  netgun: {
+    id: "netgun",
+    name: "网枪",
+    range: 280,
+    coneDeg: 16,
+    damage: 0,
+    knockback: 0,
+    cooldown: 1.1,
+    melee: false,
+    maxAmmo: 0,
+    reloadTime: 0,
+    rootTime: 1.4,
+  },
+};
+
+function isWeaponId(value: unknown): value is WeaponId {
+  return typeof value === "string" && (WEAPON_ORDER as string[]).includes(value);
+}
 
 interface GrabObject {
   kind: ObjectKind;
@@ -58,6 +141,7 @@ interface GrabObject {
   hp: number;
   maxHp: number;
   impactCooldown: number;
+  rootTime: number;
 }
 
 interface GamePlayer {
@@ -87,6 +171,11 @@ interface GamePlayer {
   meleeAnim: number;
   meleeAngle: number;
   enemyBiteWindup: number;
+  weapon: WeaponId;
+  ammo: number;
+  reloadTimer: number;
+  perfectWindow: number;
+  reelReady: boolean;
 }
 
 const ENEMY_SPAWNS = [
@@ -99,7 +188,6 @@ const PLAYER_SPAWN = { x: 300, y: 430 };
 const SECOND_PLAYER_SPAWN = { x: 300, y: 560 };
 const REVIVE_RANGE = 78;
 const REVIVE_TIME = 1.2;
-const MELEE_COOLDOWN = 0.42;
 const MELEE_ANIM = 0.16;
 const HOOK_PREDICTION_TIMEOUT = 2.5;
 const SNAPSHOT_INTERVAL = 1 / 30;
@@ -160,6 +248,7 @@ export class GrayboxScene extends Phaser.Scene {
   private titleText!: Phaser.GameObjects.Text;
   private objectiveText!: Phaser.GameObjects.Text;
   private controlsText!: Phaser.GameObjects.Text;
+  private weaponText!: Phaser.GameObjects.Text;
   private scoreText!: Phaser.GameObjects.Text;
   private ratingText!: Phaser.GameObjects.Text;
   private hpText!: Phaser.GameObjects.Text;
@@ -184,6 +273,7 @@ export class GrayboxScene extends Phaser.Scene {
     roundId: 0,
     reviveHeld: false,
     pointerHeld: false,
+    weapon: "crowbar",
   };
   private latestSnapshot: GameSnapshot | null = null;
   private snapshotBuffer: BufferedSnapshot[] = [];
@@ -214,6 +304,7 @@ export class GrayboxScene extends Phaser.Scene {
     hp: 2,
     maxHp: 2,
     impactCooldown: 0,
+    rootTime: 0,
   };
 
   private crate: GrabObject = {
@@ -231,6 +322,25 @@ export class GrayboxScene extends Phaser.Scene {
     hp: 0,
     maxHp: 0,
     impactCooldown: 0,
+    rootTime: 0,
+  };
+
+  private anchor: GrabObject = {
+    kind: "anchor",
+    x: ANCHOR_POS.x,
+    y: ANCHOR_POS.y,
+    vx: 0,
+    vy: 0,
+    radius: ANCHOR_RADIUS,
+    mass: 999,
+    state: "free",
+    alive: true,
+    throwTimer: 0,
+    respawnTimer: 0,
+    hp: 0,
+    maxHp: 0,
+    impactCooldown: 0,
+    rootTime: 0,
   };
 
   private score = 0;
@@ -242,6 +352,7 @@ export class GrayboxScene extends Phaser.Scene {
   private hookHits = 0;
   private kills = 0;
   private hitsTaken = 0;
+  private perfectThrows = 0;
   private bestScore = 0;
   private paused = false;
 
@@ -368,6 +479,11 @@ export class GrayboxScene extends Phaser.Scene {
       meleeAnim: 0,
       meleeAngle: 0,
       enemyBiteWindup: 0,
+      weapon: "crowbar",
+      ammo: WEAPON_DEFS.nailgun.maxAmmo,
+      reloadTimer: 0,
+      perfectWindow: 0,
+      reelReady: false,
     };
   }
 
@@ -402,6 +518,7 @@ export class GrayboxScene extends Phaser.Scene {
     const seq = this.guestActionSeq;
     this.socket()?.emit("guestAction", {
       type,
+      weapon: local.weapon,
       aimAngle: Phaser.Math.Angle.Between(local.x, local.y, target.x, target.y),
       targetX: target.x,
       targetY: target.y,
@@ -409,6 +526,7 @@ export class GrayboxScene extends Phaser.Scene {
       originY: local.y,
       roundId: this.roundId,
       seq,
+      perfectRelease: type === "pointerUp" ? local.perfectWindow > 0 : undefined,
     } satisfies GuestAction);
     return seq;
   }
@@ -428,6 +546,7 @@ export class GrayboxScene extends Phaser.Scene {
           roundId: Number.isFinite(input?.roundId) ? (input.roundId as number) : -1,
           reviveHeld: Boolean(input?.reviveHeld),
           pointerHeld: Boolean(input?.pointerHeld),
+          weapon: isWeaponId(input?.weapon) ? input.weapon : this.guestInput.weapon,
         };
       };
       const onGuestAction = (action: GuestAction) => {
@@ -436,6 +555,10 @@ export class GrayboxScene extends Phaser.Scene {
         if (Number.isFinite(action.roundId) && action.roundId !== this.roundId) return;
         if (Number.isFinite(action.seq)) {
           this.lastGuestActionSeq = action.seq as number;
+        }
+        if (isWeaponId(action.weapon)) {
+          guest.weapon = action.weapon;
+          this.guestInput.weapon = action.weapon;
         }
         if (Number.isFinite(action.originX) && Number.isFinite(action.originY)) {
           guest.x = Phaser.Math.Clamp(
@@ -458,7 +581,9 @@ export class GrayboxScene extends Phaser.Scene {
           // still controls the release direction.
           if (action.type === "pointerDown" || action.type === "melee") {
             const candidates =
-              action.type === "melee" ? [this.enemy] : [this.enemy, this.crate];
+              action.type === "melee"
+                ? [this.enemy]
+                : [this.enemy, this.crate, this.anchor];
             let best: GrabObject | null = null;
             let bestDistance = Number.POSITIVE_INFINITY;
             for (const candidate of candidates) {
@@ -499,11 +624,13 @@ export class GrayboxScene extends Phaser.Scene {
           this.tryStartHook(guest, guest.aimAngle);
         } else if (action.type === "pointerUp") {
           guest.pointerHeld = false;
-          this.onPointerUp(guest);
+          this.onPointerUp(guest, Boolean(action.perfectRelease));
         } else if (action.type === "dash") {
           this.performDash(guest, this.guestInput.moveX, this.guestInput.moveY);
         } else if (action.type === "melee") {
-          this.tryMelee(guest);
+          this.tryWeaponAttack(guest);
+        } else if (action.type === "reload") {
+          this.startReload(guest);
         }
       };
       const onGuestResetRequest = () => {
@@ -558,6 +685,9 @@ export class GrayboxScene extends Phaser.Scene {
           meleeAnim: player.meleeAnim,
           meleeAngle: player.meleeAngle,
           enemyBiteWindup: player.enemyBiteWindup,
+          weapon: player.weapon,
+          ammo: player.ammo,
+          reloadTimer: player.reloadTimer,
         }),
       ),
       enemy: {
@@ -567,6 +697,7 @@ export class GrayboxScene extends Phaser.Scene {
         alive: this.enemy.alive,
         hp: this.enemy.hp,
         maxHp: this.enemy.maxHp,
+        rootTime: this.enemy.rootTime,
       },
       crate: {
         x: this.crate.x,
@@ -583,6 +714,7 @@ export class GrayboxScene extends Phaser.Scene {
       hookHits: this.hookHits,
       kills: this.kills,
       hitsTaken: this.hitsTaken,
+      perfectThrows: this.perfectThrows,
     };
   }
 
@@ -747,7 +879,18 @@ export class GrayboxScene extends Phaser.Scene {
             ? this.enemy
             : target.hookTarget === "crate"
               ? this.crate
-              : null;
+              : target.hookTarget === "anchor"
+                ? this.anchor
+                : null;
+      }
+      if (!isLocal || roundChanged) {
+        player.weapon = target.weapon;
+        player.ammo = target.ammo;
+        player.reloadTimer = target.reloadTimer;
+      }
+      if (roundChanged) {
+        player.perfectWindow = 0;
+        player.reelReady = false;
       }
       // The guest predicts its own melee swing locally; don't overwrite it from a
       // host snapshot that arrives late. Remote players' swings still come from snapshots.
@@ -784,6 +927,7 @@ export class GrayboxScene extends Phaser.Scene {
     setObjectPosition(this.enemy, snapshot.enemy, remotePositions?.enemy);
     this.enemy.hp = snapshot.enemy.hp;
     this.enemy.maxHp = snapshot.enemy.maxHp;
+    this.enemy.rootTime = snapshot.enemy.rootTime;
     setObjectPosition(this.crate, snapshot.crate, remotePositions?.crate);
 
     this.score = snapshot.score;
@@ -793,6 +937,7 @@ export class GrayboxScene extends Phaser.Scene {
     this.hookHits = snapshot.hookHits;
     this.kills = snapshot.kills;
     this.hitsTaken = snapshot.hitsTaken;
+    this.perfectThrows = snapshot.perfectThrows;
 
     const wasGameOver = this.gameOver;
     this.gameOver = snapshot.gameOver;
@@ -806,7 +951,7 @@ export class GrayboxScene extends Phaser.Scene {
             ? "队伍倒下了"
             : "被废料怪撞倒了";
       this.gameOverText.setText(
-        `${title}\n回收分 ${this.score} · 风格 ${this.rating}\n钩中 ${this.hookHits}/${this.shots} · 击杀 ${this.kills} · 受伤 ${this.hitsTaken}\n按 R 再来一局`,
+        `${title}\n回收分 ${this.score} · 风格 ${this.rating}\n钩中 ${this.hookHits}/${this.shots} · 击杀 ${this.kills} · 完美 ${this.perfectThrows} · 受伤 ${this.hitsTaken}\n按 R 再来一局`,
       );
       this.overlay.setVisible(true);
       this.gameOverText.setVisible(true);
@@ -824,6 +969,7 @@ export class GrayboxScene extends Phaser.Scene {
     const localIndex = this.context.localIndex;
     const killsDelta = snapshot.kills - prev.kills;
     const scoreDelta = snapshot.score - prev.score;
+    const perfectDelta = snapshot.perfectThrows - prev.perfectThrows;
 
     if (killsDelta > 0) {
       let label = "击杀";
@@ -839,6 +985,10 @@ export class GrayboxScene extends Phaser.Scene {
         label = "近战击杀";
         color = "#fff0b2";
         burstColor = 0xfff0b2;
+      } else if (killsDelta === 1 && scoreDelta === 90) {
+        label = "射钉枪补刀";
+        color = "#bfeaff";
+        burstColor = 0x9be7e0;
       }
       const shownScore = scoreDelta > 0 ? ` +${scoreDelta}` : "";
       const useHazard = killsDelta === 1 && scoreDelta === 100;
@@ -856,7 +1006,24 @@ export class GrayboxScene extends Phaser.Scene {
       this.showFloatingText(snapshot.enemy.x, snapshot.enemy.y - 30, "硬壳 -1", "#ffd166", 16);
     }
 
-    if (killsDelta === 0 && scoreDelta > 0) {
+    if (perfectDelta > 0 && killsDelta === 0 && scoreDelta > 0) {
+      this.sfx.perfectRelease();
+      this.showFloatingText(
+        this.localPlayer.x,
+        this.localPlayer.y - 38,
+        `完美释放 +${scoreDelta}`,
+        "#9be7e0",
+        18,
+      );
+    }
+
+    if (snapshot.enemy.rootTime > prev.enemy.rootTime && snapshot.enemy.rootTime > 0) {
+      this.sfx.netHit();
+      this.showFloatingText(snapshot.enemy.x, snapshot.enemy.y - 36, "被网住！", "#9be7e0", 18);
+      this.spawnBurst(snapshot.enemy.x, snapshot.enemy.y, 0x9be7e0, 6);
+    }
+
+    if (killsDelta === 0 && scoreDelta > 0 && perfectDelta === 0) {
       this.sfx.recycle();
       this.showFloatingText(
         HAZARD.centerX + 82,
@@ -931,6 +1098,13 @@ export class GrayboxScene extends Phaser.Scene {
     const local = this.localPlayer;
     local.meleeCooldown = Math.max(0, local.meleeCooldown - dt);
     local.meleeAnim = Math.max(0, local.meleeAnim - dt);
+    if (local.reloadTimer > 0) {
+      local.reloadTimer = Math.max(0, local.reloadTimer - dt);
+      if (local.reloadTimer === 0) {
+        local.ammo = WEAPON_DEFS.nailgun.maxAmmo;
+        this.sfx.reload();
+      }
+    }
     if (!local.downed && !this.gameOver) {
       local.aimAngle = input.aimAngle;
       local.aimTargetX = input.targetX;
@@ -960,7 +1134,13 @@ export class GrayboxScene extends Phaser.Scene {
       }
 
       const attachedSlowdown = local.hookState === "attached" ? 0.86 : 1;
-      if (local.dashTime > 0) {
+      const anchorTarget =
+        local.hookState === "attached" && local.hookTarget?.kind === "anchor" && input.pointerHeld
+          ? local.hookTarget
+          : null;
+      if (anchorTarget) {
+        this.pullPlayerTowardAnchor(local, anchorTarget, dt);
+      } else if (local.dashTime > 0) {
         local.x += local.dashDx * 900 * dt;
         local.y += local.dashDy * 900 * dt;
       } else {
@@ -969,8 +1149,11 @@ export class GrayboxScene extends Phaser.Scene {
       }
       local.x = Phaser.Math.Clamp(local.x, ARENA.left + PLAYER_RADIUS, ARENA.right - PLAYER_RADIUS);
       local.y = Phaser.Math.Clamp(local.y, ARENA.top + PLAYER_RADIUS, ARENA.bottom - PLAYER_RADIUS);
+      this.updatePerfectReleaseWindow(local, dt);
     } else {
       this.guestHookPredictionActive = false;
+      local.reelReady = false;
+      local.perfectWindow = 0;
     }
 
     this.inputAccumulator += dt;
@@ -1095,10 +1278,26 @@ export class GrayboxScene extends Phaser.Scene {
       bg.lineBetween(a.x, a.y, b.x, b.y);
     }
 
+    // Overhead crane arm and its hookable anchor in the upper-left corner.
+    const anchorBase = this.projectWorld(ANCHOR_POS.x, ANCHOR_POS.y);
+    const anchorTop = this.projectWorld(ANCHOR_POS.x, ANCHOR_POS.y, 74);
+    const boomEnd = this.projectWorld(ARENA.left + 24, ANCHOR_POS.y, 74);
+    bg.lineStyle(10, 0x314454, 1);
+    bg.lineBetween(boomEnd.x, boomEnd.y, anchorTop.x, anchorTop.y);
+    bg.lineStyle(4, 0x6f8a9b, 0.95);
+    bg.lineBetween(boomEnd.x, boomEnd.y - 4, anchorTop.x, anchorTop.y - 4);
+    bg.lineStyle(8, 0x314454, 1);
+    bg.lineBetween(anchorTop.x, anchorTop.y, anchorBase.x, anchorBase.y);
+    bg.lineStyle(2, 0xffd166, 0.9);
+    bg.lineBetween(anchorTop.x, anchorTop.y + 4, anchorBase.x, anchorBase.y);
+    bg.fillStyle(0xffd166, 0.95);
+    bg.fillCircle(anchorBase.x, anchorBase.y, 7);
+
     // Labels, placed through the same projection.
     const labels: Array<[number, number, string, string, number]> = [
       [HAZARD.centerX, HAZARD.top + 30, "回收炉", "#ffb057", 24],
       [HAZARD.centerX, HAZARD.top + 66, "把废料怪甩进来", "#e8a77e", 13],
+      [ANCHOR_POS.x, ANCHOR_POS.y + 64, "吊机锚点", "#ffd166", 15],
       [ARENA.centerX, ARENA.bottom - 26, "废料场 · 30 秒灰盒 · 小心反咬", "#284a5c", 12],
     ];
     for (const [x, y, text, color, size] of labels) {
@@ -1128,7 +1327,7 @@ export class GrayboxScene extends Phaser.Scene {
       .setResolution(2);
 
     this.objectiveText = this.add
-      .text(158, 20, "灰盒 0.5.2 · 2.5D 双人联机 · 回收炉 / 撞墙 / 近战", {
+      .text(158, 20, "灰盒 0.6 · 2.5D 双人联机 · 钩爪精通 / 多能工", {
         fontFamily: FONT,
         fontSize: "15px",
         color: "#9cc7d5",
@@ -1137,10 +1336,25 @@ export class GrayboxScene extends Phaser.Scene {
       .setResolution(2);
 
     this.controlsText = this.add
-      .text(44, 56, "WASD 移动 · 鼠标瞄准 · 左键 抛钩/收线/甩出 · 右键 挥棍 · 空格 冲刺 · E 救援 · R 重开", {
+      .text(
+        44,
+        54,
+        "WASD 移动 · 左键 抛钩/收线/甩出 · 右键 使用工具 · Q 切换工具 · R 射钉枪装填/重开 · 空格 冲刺 · E 救援",
+        {
+          fontFamily: FONT,
+          fontSize: "13px",
+          color: "#78a6b8",
+        },
+      )
+      .setDepth(5)
+      .setResolution(2);
+
+    this.weaponText = this.add
+      .text(44, 76, "工具：撬棍", {
         fontFamily: FONT,
-        fontSize: "13px",
-        color: "#78a6b8",
+        fontSize: "14px",
+        fontStyle: "bold",
+        color: "#ffd166",
       })
       .setDepth(5)
       .setResolution(2);
@@ -1238,17 +1452,37 @@ export class GrayboxScene extends Phaser.Scene {
   }
 
   private createInput(): void {
-    this.keys = this.input.keyboard!.addKeys("W,A,S,D,SPACE,R,E,F") as Record<string, Phaser.Input.Keyboard.Key>;
+    this.keys = this.input.keyboard!.addKeys("W,A,S,D,SPACE,Q,R,E,F") as Record<string, Phaser.Input.Keyboard.Key>;
     this.input.keyboard!.addCapture("SPACE");
     this.input.mouse?.disableContextMenu();
 
+    this.input.keyboard!.on("keydown-Q", (event: KeyboardEvent) => {
+      if (event.repeat) return;
+      const local = this.localPlayer;
+      if (this.gameOver || local.downed) return;
+      this.cycleWeapon(local);
+      if (this.context.mode === "guest") {
+        this.sendGuestAction("switchWeapon");
+      }
+    });
+
     this.input.keyboard!.on("keydown-R", (event: KeyboardEvent) => {
       if (event.repeat) return;
+      const local = this.localPlayer;
+      const nailgunReady = !this.gameOver && !local.downed && local.weapon === "nailgun";
       if (this.context.mode === "guest") {
+        if (nailgunReady) {
+          if (this.startReload(local)) this.sendGuestAction("reload");
+          return;
+        }
         this.socket()?.emit("guestResetRequest");
-      } else {
-        this.resetGame();
+        return;
       }
+      if (nailgunReady) {
+        this.startReload(local);
+        return;
+      }
+      this.resetGame();
     });
 
     this.input.on("pointermove", () => {
@@ -1270,18 +1504,7 @@ export class GrayboxScene extends Phaser.Scene {
           this.guestHookPredictionTravel = 0;
           this.guestHookPredictionSeq = this.sendGuestAction("pointerDown");
         } else if (pointer.button === 2) {
-          if (
-            !this.gameOver &&
-            !guest.downed &&
-            guest.meleeCooldown <= 0
-          ) {
-            guest.meleeCooldown = MELEE_COOLDOWN;
-            guest.meleeAnim = MELEE_ANIM;
-            guest.meleeAngle = aim;
-            guest.aimAngle = aim;
-            this.sfx.meleeSwing();
-            this.sendGuestAction("melee");
-          }
+          this.tryGuestWeaponAttack(guest, aim);
         }
         return;
       }
@@ -1292,7 +1515,8 @@ export class GrayboxScene extends Phaser.Scene {
         player.pointerHeld = true;
         this.tryStartHook(player, this.getPointerAimAngle(player, pointer));
       } else if (pointer.button === 2) {
-        this.tryMelee(player);
+        player.aimAngle = this.getPointerAimAngle(player, pointer);
+        this.tryWeaponAttack(player);
       }
     });
 
@@ -1337,6 +1561,11 @@ export class GrayboxScene extends Phaser.Scene {
       p.meleeAnim = 0;
       p.meleeAngle = 0;
       p.enemyBiteWindup = 0;
+      p.weapon = "crowbar";
+      p.ammo = WEAPON_DEFS.nailgun.maxAmmo;
+      p.reloadTimer = 0;
+      p.perfectWindow = 0;
+      p.reelReady = false;
     }
 
     this.score = 0;
@@ -1348,6 +1577,7 @@ export class GrayboxScene extends Phaser.Scene {
     this.hookHits = 0;
     this.kills = 0;
     this.hitsTaken = 0;
+    this.perfectThrows = 0;
     this.guestInput = {
       moveX: 0,
       moveY: 0,
@@ -1357,6 +1587,7 @@ export class GrayboxScene extends Phaser.Scene {
       roundId: this.roundId,
       reviveHeld: false,
       pointerHeld: false,
+      weapon: "crowbar",
     };
     this.latestSnapshot = null;
     this.snapshotBuffer = [];
@@ -1385,6 +1616,7 @@ export class GrayboxScene extends Phaser.Scene {
     e.hp = 2;
     e.maxHp = 2;
     e.impactCooldown = 0;
+    e.rootTime = 0;
   }
 
   private resetCrate(): void {
@@ -1400,6 +1632,7 @@ export class GrayboxScene extends Phaser.Scene {
     c.hp = 0;
     c.maxHp = 0;
     c.impactCooldown = 0;
+    c.rootTime = 0;
   }
 
   private spawnEnemy(): void {
@@ -1435,6 +1668,8 @@ export class GrayboxScene extends Phaser.Scene {
 
     this.shots += 1;
     player.enemyBiteWindup = 0;
+    player.reelReady = false;
+    player.perfectWindow = 0;
     player.hookState = "flying";
     player.hookX = player.x;
     player.hookY = player.y;
@@ -1444,13 +1679,153 @@ export class GrayboxScene extends Phaser.Scene {
     this.sfx.hook();
   }
 
-  private tryMelee(player: GamePlayer): void {
-    if (this.gameOver || player.downed || player.meleeCooldown > 0) return;
-    player.meleeCooldown = MELEE_COOLDOWN;
-    player.meleeAnim = MELEE_ANIM;
-    player.meleeAngle = player.aimAngle;
-    this.sfx.meleeSwing();
+  private cycleWeapon(player: GamePlayer): void {
+    if (this.gameOver || player.downed) return;
+    const index = WEAPON_ORDER.indexOf(player.weapon);
+    player.weapon = WEAPON_ORDER[(index + 1) % WEAPON_ORDER.length];
+    this.sfx.switchWeapon();
+    this.showFloatingText(player.x, player.y - 34, WEAPON_DEFS[player.weapon].name, "#ffd166", 14);
+  }
 
+  private startReload(player: GamePlayer): boolean {
+    if (
+      player.weapon !== "nailgun" ||
+      player.reloadTimer > 0 ||
+      player.ammo >= WEAPON_DEFS.nailgun.maxAmmo
+    ) {
+      return false;
+    }
+    player.reloadTimer = WEAPON_DEFS.nailgun.reloadTime;
+    this.sfx.reload();
+    return true;
+  }
+
+  private updatePerfectReleaseWindow(player: GamePlayer, dt: number): void {
+    const target = player.hookTarget;
+    if (player.hookState !== "attached" || !target || target.kind === "anchor" || !target.alive) {
+      player.reelReady = false;
+      player.perfectWindow = 0;
+      return;
+    }
+    if (!player.reelReady) {
+      const dist = Phaser.Math.Distance.Between(player.x, player.y, target.x, target.y);
+      if (dist <= REEL_READY_DISTANCE) {
+        player.reelReady = true;
+        player.perfectWindow = PERFECT_WINDOW;
+      }
+    }
+    if (player.reelReady) {
+      player.perfectWindow = Math.max(0, player.perfectWindow - dt);
+    }
+  }
+
+  private pullPlayerTowardAnchor(player: GamePlayer, anchor: GrabObject, dt: number): void {
+    const dx = anchor.x - player.x;
+    const dy = anchor.y - player.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= ANCHOR_STOP_DISTANCE) return;
+    const step = Math.min(dist - ANCHOR_STOP_DISTANCE, ANCHOR_PULL_SPEED * dt);
+    player.x += (dx / (dist || 1)) * step;
+    player.y += (dy / (dist || 1)) * step;
+  }
+
+  private spawnTracer(x: number, y: number, angle: number, range: number, color: number): void {
+    const start = this.projectWorld(x, y, 18);
+    const end = this.projectWorld(x + Math.cos(angle) * range, y + Math.sin(angle) * range, 18);
+    const tracer = this.add.graphics().setDepth(8);
+    tracer.lineStyle(3, color, 0.9);
+    tracer.lineBetween(start.x, start.y, end.x, end.y);
+    tracer.fillStyle(color, 0.95);
+    tracer.fillCircle(end.x, end.y, 3);
+    this.tweens.add({
+      targets: tracer,
+      alpha: 0,
+      duration: 160,
+      onComplete: () => tracer.destroy(),
+    });
+  }
+
+  private applyNet(enemy: GrabObject, rootTime: number): void {
+    enemy.rootTime = rootTime;
+    enemy.state = "free";
+    enemy.vx = 0;
+    enemy.vy = 0;
+    for (const player of this.players) {
+      if (player.hookTarget === enemy) {
+        player.hookState = "idle";
+        player.hookTarget = null;
+        player.enemyBiteWindup = 0;
+        player.reelReady = false;
+        player.perfectWindow = 0;
+      }
+    }
+    this.showFloatingText(enemy.x, enemy.y - 32, `定身 ${rootTime.toFixed(1)}s`, "#9be7e0", 16);
+    this.sfx.netHit();
+  }
+
+  private tryGuestWeaponAttack(player: GamePlayer, aim: number): void {
+    if (this.gameOver || player.downed || player.meleeCooldown > 0 || player.reloadTimer > 0) return;
+    const def = WEAPON_DEFS[player.weapon];
+    if (def.melee) {
+      player.meleeCooldown = def.cooldown;
+      player.meleeAnim = MELEE_ANIM;
+      player.meleeAngle = aim;
+      player.aimAngle = aim;
+      if (player.weapon === "fork") this.sfx.forkSwing();
+      else this.sfx.meleeSwing();
+    } else {
+      if (player.weapon === "nailgun") {
+        if (player.ammo <= 0) {
+          this.startReload(player);
+          this.sendGuestAction("reload");
+          return;
+        }
+      }
+      player.meleeCooldown = def.cooldown;
+      player.aimAngle = aim;
+      if (player.weapon === "nailgun") {
+        player.ammo = Math.max(0, player.ammo - 1);
+        this.sfx.nailShot();
+        if (player.ammo <= 0) this.startReload(player);
+      } else {
+        this.sfx.netShot();
+      }
+      this.spawnTracer(
+        player.x,
+        player.y,
+        aim,
+        def.range,
+        player.weapon === "nailgun" ? 0xfff0b2 : 0x9be7e0,
+      );
+    }
+    this.sendGuestAction("melee");
+  }
+
+  private tryWeaponAttack(player: GamePlayer): void {
+    if (this.gameOver || player.downed || player.meleeCooldown > 0 || player.reloadTimer > 0) return;
+    const def = WEAPON_DEFS[player.weapon];
+    if (def.melee) {
+      player.meleeCooldown = def.cooldown;
+      player.meleeAnim = MELEE_ANIM;
+      player.meleeAngle = player.aimAngle;
+      if (player.weapon === "fork") this.sfx.forkSwing();
+      else this.sfx.meleeSwing();
+      this.meleeAttack(player, def);
+      return;
+    }
+
+    if (player.weapon === "nailgun") {
+      if (player.ammo <= 0) {
+        this.startReload(player);
+        return;
+      }
+    }
+
+    player.meleeCooldown = def.cooldown;
+    this.rangedAttack(player, def);
+  }
+
+  private meleeAttack(player: GamePlayer, def: WeaponDefinition): void {
     const e = this.enemy;
     if (!e.alive || e.state === "attached") return;
 
@@ -1462,10 +1837,10 @@ export class GrayboxScene extends Phaser.Scene {
     // The remote guest clicks against a slightly old enemy position. Give that
     // shot a little extra reach so a normal melee swing does not whiff only
     // because the host's copy of the enemy moved during the round trip.
-    const meleeRange = this.context.mode === "host" && player.index === 1 ? 128 : 96;
-    if (dist > meleeRange || angleDiff > Phaser.Math.DegToRad(58)) return;
+    const meleeRange = def.range + (this.context.mode === "host" && player.index === 1 ? 32 : 0);
+    if (dist > meleeRange || angleDiff > Phaser.Math.DegToRad(def.coneDeg)) return;
 
-    e.hp -= 1;
+    e.hp -= def.damage;
     this.cameras.main.shake(70, 0.004);
     if (e.hp <= 0) {
       this.killEnemy("melee");
@@ -1475,11 +1850,51 @@ export class GrayboxScene extends Phaser.Scene {
     const nx = dx / (dist || 1);
     const ny = dy / (dist || 1);
     e.state = "thrown";
-    e.vx = nx * 620;
-    e.vy = ny * 620;
+    e.vx = nx * def.knockback;
+    e.vy = ny * def.knockback;
     e.throwTimer = 0.35;
     this.showFloatingText(e.x, e.y - 30, "硬壳 -1", "#ffd166", 16);
     this.sfx.hit();
+  }
+
+  private rangedAttack(player: GamePlayer, def: WeaponDefinition): void {
+    const e = this.enemy;
+    const dx = e.x - player.x;
+    const dy = e.y - player.y;
+    const dist = Math.hypot(dx, dy);
+    const facing = Phaser.Math.Angle.Between(player.x, player.y, e.x, e.y);
+    const angleDiff = Math.abs(Phaser.Math.Angle.Wrap(facing - player.aimAngle));
+    const hit = e.alive && dist <= def.range && angleDiff <= Phaser.Math.DegToRad(def.coneDeg);
+    const nx = dx / (dist || 1);
+    const ny = dy / (dist || 1);
+    const tracerColor = player.weapon === "nailgun" ? 0xfff0b2 : 0x9be7e0;
+    this.spawnTracer(player.x, player.y, player.aimAngle, def.range, tracerColor);
+
+    if (player.weapon === "nailgun") {
+      player.ammo = Math.max(0, player.ammo - 1);
+      this.sfx.nailShot();
+      if (hit) {
+        e.hp -= def.damage;
+        this.cameras.main.shake(55, 0.003);
+        if (e.hp <= 0) {
+          this.killEnemy("nail");
+        } else {
+          if (e.state === "free") {
+            e.state = "thrown";
+            e.vx = nx * def.knockback;
+            e.vy = ny * def.knockback;
+            e.throwTimer = 0.18;
+          }
+          this.showFloatingText(e.x, e.y - 30, "硬壳 -1", "#bfeaff", 16);
+          this.sfx.hit();
+        }
+      }
+      if (player.ammo <= 0) this.startReload(player);
+      return;
+    }
+
+    this.sfx.netShot();
+    if (hit) this.applyNet(e, def.rootTime);
   }
 
   private getPointerAimAngle(player: GamePlayer, pointer?: Phaser.Input.Pointer): number {
@@ -1488,22 +1903,35 @@ export class GrayboxScene extends Phaser.Scene {
     return Phaser.Math.Angle.Between(player.x, player.y, world.x, world.y);
   }
 
-  private onPointerUp(player: GamePlayer): void {
+  private onPointerUp(player: GamePlayer, perfectRequested = false): void {
     if (player.hookState === "attached") {
-      this.throwHook(player);
+      this.throwHook(player, perfectRequested);
     } else if (player.hookState === "flying") {
       player.hookState = "returning";
       this.sfx.miss();
     }
   }
 
-  private throwHook(player: GamePlayer): void {
+  private throwHook(player: GamePlayer, perfectRequested = false): void {
     const target = player.hookTarget;
     if (!target || !target.alive) {
       player.hookState = "idle";
       player.hookTarget = null;
+      player.enemyBiteWindup = 0;
+      player.reelReady = false;
+      player.perfectWindow = 0;
       return;
     }
+    if (target.kind === "anchor") {
+      player.hookState = "idle";
+      player.hookTarget = null;
+      player.enemyBiteWindup = 0;
+      player.reelReady = false;
+      player.perfectWindow = 0;
+      return;
+    }
+
+    const perfect = player.perfectWindow > 0 || (perfectRequested && player.reelReady);
 
     let dx = player.aimTargetX - target.x;
     let dy = player.aimTargetY - target.y;
@@ -1524,7 +1952,8 @@ export class GrayboxScene extends Phaser.Scene {
       length = 1;
     }
 
-    const throwSpeed = 1100 / Math.sqrt(target.mass);
+    const throwSpeed =
+      (1100 / Math.sqrt(target.mass)) * (perfect ? THROW_PERFECT_MULTIPLIER : 1);
     target.vx = (dx / length) * throwSpeed;
     target.vy = (dy / length) * throwSpeed;
     target.state = "thrown";
@@ -1533,7 +1962,24 @@ export class GrayboxScene extends Phaser.Scene {
     player.hookState = "idle";
     player.hookTarget = null;
     player.enemyBiteWindup = 0;
-    this.sfx.throwObject();
+    player.reelReady = false;
+    player.perfectWindow = 0;
+    if (perfect) {
+      this.perfectThrows += 1;
+      this.score += PERFECT_RELEASE_BONUS;
+      this.updateRating();
+      this.showFloatingText(
+        target.x,
+        target.y - 38,
+        `完美释放 +${PERFECT_RELEASE_BONUS}`,
+        "#9be7e0",
+        18,
+      );
+      this.sfx.perfectRelease();
+      this.updateHud();
+    } else {
+      this.sfx.throwObject();
+    }
   }
 
   private getLocalInput(): PlayerInput {
@@ -1561,6 +2007,7 @@ export class GrayboxScene extends Phaser.Scene {
       roundId: this.roundId,
       reviveHeld: this.keys.E.isDown || this.keys.F.isDown,
       pointerHeld: this.input.activePointer.leftButtonDown(),
+      weapon: player.weapon,
     };
   }
 
@@ -1593,6 +2040,13 @@ export class GrayboxScene extends Phaser.Scene {
       p.dashTime = Math.max(0, p.dashTime - dt);
       p.meleeCooldown = Math.max(0, p.meleeCooldown - dt);
       p.meleeAnim = Math.max(0, p.meleeAnim - dt);
+      if (p.reloadTimer > 0) {
+        p.reloadTimer = Math.max(0, p.reloadTimer - dt);
+        if (p.reloadTimer === 0) {
+          p.ammo = WEAPON_DEFS.nailgun.maxAmmo;
+          if (p.index === this.context.localIndex) this.sfx.reload();
+        }
+      }
 
       if (p.downed) {
         p.pointerHeld = false;
@@ -1600,6 +2054,8 @@ export class GrayboxScene extends Phaser.Scene {
         p.hookState = "idle";
         p.hookTarget = null;
         p.enemyBiteWindup = 0;
+        p.reelReady = false;
+        p.perfectWindow = 0;
         continue;
       }
 
@@ -1621,6 +2077,9 @@ export class GrayboxScene extends Phaser.Scene {
         p.aimAngle = Phaser.Math.Angle.Between(p.x, p.y, input.targetX, input.targetY);
       }
       p.reviveHeld = input.reviveHeld;
+      if (p.index !== this.context.localIndex && isWeaponId(input.weapon)) {
+        p.weapon = input.weapon;
+      }
 
       const moveX = input.moveX;
       const moveY = input.moveY;
@@ -1634,7 +2093,13 @@ export class GrayboxScene extends Phaser.Scene {
       }
 
       const attachedSlowdown = p.hookState === "attached" ? 0.86 : 1;
-      if (p.dashTime > 0) {
+      const anchorTarget =
+        p.hookState === "attached" && p.hookTarget?.kind === "anchor" && input.pointerHeld
+          ? p.hookTarget
+          : null;
+      if (anchorTarget) {
+        this.pullPlayerTowardAnchor(p, anchorTarget, dt);
+      } else if (p.dashTime > 0) {
         p.x += p.dashDx * 900 * dt;
         p.y += p.dashDy * 900 * dt;
       } else {
@@ -1658,7 +2123,7 @@ export class GrayboxScene extends Phaser.Scene {
 
       let hit: GrabObject | null = null;
       let hitDistance = Number.POSITIVE_INFINITY;
-      for (const obj of [this.enemy, this.crate]) {
+      for (const obj of [this.enemy, this.crate, this.anchor]) {
         if (!obj.alive || obj.state !== "free") continue;
         const distance = this.distanceToSegment(obj.x, obj.y, px, py, nx, ny);
         if (distance < obj.radius + 8 && distance < hitDistance) {
@@ -1670,10 +2135,14 @@ export class GrayboxScene extends Phaser.Scene {
       if (hit) {
         player.hookState = "attached";
         player.hookTarget = hit;
+        player.reelReady = false;
+        player.perfectWindow = 0;
         this.hookHits += 1;
-        hit.state = "attached";
-        hit.vx = 0;
-        hit.vy = 0;
+        if (hit.kind !== "anchor") {
+          hit.state = "attached";
+          hit.vx = 0;
+          hit.vy = 0;
+        }
         player.hookX = hit.x;
         player.hookY = hit.y;
         this.sfx.attach();
@@ -1697,11 +2166,20 @@ export class GrayboxScene extends Phaser.Scene {
         player.enemyBiteWindup = 0;
         player.hookState = "idle";
         player.hookTarget = null;
+        player.reelReady = false;
+        player.perfectWindow = 0;
         return;
       }
 
       if (!player.pointerHeld) {
         this.throwHook(player);
+        return;
+      }
+
+      if (target.kind === "anchor") {
+        player.enemyBiteWindup = 0;
+        player.hookX = target.x;
+        player.hookY = target.y;
         return;
       }
 
@@ -1718,6 +2196,7 @@ export class GrayboxScene extends Phaser.Scene {
       }
       player.hookX = target.x;
       player.hookY = target.y;
+      this.updatePerfectReleaseWindow(player, dt);
 
       if (target.kind === "enemy" && dist <= ENEMY_BITE_RANGE) {
         if (player.enemyBiteWindup <= 0) {
@@ -1782,24 +2261,30 @@ export class GrayboxScene extends Phaser.Scene {
       }
 
       obj.impactCooldown = Math.max(0, obj.impactCooldown - dt);
+      obj.rootTime = Math.max(0, obj.rootTime - dt);
 
       if (obj.state === "free") {
         if (obj.kind === "enemy") {
-          const target = this.nearestActivePlayer(obj.x, obj.y);
-          if (target) {
-            const dx = target.x - obj.x;
-            const dy = target.y - obj.y;
-            const dist = Math.hypot(dx, dy);
-            if (dist > 18) {
-              obj.vx = (dx / dist) * ENEMY_SPEED;
-              obj.vy = (dy / dist) * ENEMY_SPEED;
+          if (obj.rootTime > 0) {
+            obj.vx = 0;
+            obj.vy = 0;
+          } else {
+            const target = this.nearestActivePlayer(obj.x, obj.y);
+            if (target) {
+              const dx = target.x - obj.x;
+              const dy = target.y - obj.y;
+              const dist = Math.hypot(dx, dy);
+              if (dist > 18) {
+                obj.vx = (dx / dist) * ENEMY_SPEED;
+                obj.vy = (dy / dist) * ENEMY_SPEED;
+              } else {
+                obj.vx = 0;
+                obj.vy = 0;
+              }
             } else {
               obj.vx = 0;
               obj.vy = 0;
             }
-          } else {
-            obj.vx = 0;
-            obj.vy = 0;
           }
         } else {
           obj.vx = 0;
@@ -2019,7 +2504,7 @@ export class GrayboxScene extends Phaser.Scene {
     }
     const bestLine = isNewBest ? "新纪录！" : `最佳 ${this.bestScore.toString().padStart(4, "0")}`;
     this.gameOverText.setText(
-      `${title}\n回收分 ${this.score} · 风格 ${this.rating}\n钩中 ${this.hookHits}/${this.shots} · 击杀 ${this.kills} · 受伤 ${this.hitsTaken}\n${bestLine}\n按 R 再来一局`,
+      `${title}\n回收分 ${this.score} · 风格 ${this.rating}\n钩中 ${this.hookHits}/${this.shots} · 击杀 ${this.kills} · 完美 ${this.perfectThrows} · 受伤 ${this.hitsTaken}\n${bestLine}\n按 R 再来一局`,
     );
     this.overlay.setVisible(true);
     this.gameOverText.setVisible(true);
@@ -2066,6 +2551,7 @@ export class GrayboxScene extends Phaser.Scene {
       furnace: { points: 100, label: "环境击杀", color: "#ffe3a3" },
       wall: { points: 110, label: "高速撞墙", color: "#ffd166" },
       melee: { points: 120, label: "近战击杀", color: "#fff0b2" },
+      nail: { points: 90, label: "射钉枪补刀", color: "#bfeaff" },
     };
     const { points, label, color } = meta[method];
     this.score += points;
@@ -2077,7 +2563,9 @@ export class GrayboxScene extends Phaser.Scene {
     const textX = method === "furnace" ? HAZARD.centerX : Phaser.Math.Clamp(e.x, 120, 1120);
     const textY = method === "furnace" ? HAZARD.bottom + 56 : burstY - 34;
     this.showFloatingText(textX, textY, `${label} +${points}`, color, 22, method === "furnace" ? 18 : 44);
-    this.spawnBurst(burstX, burstY, method === "melee" ? 0xfff0b2 : 0xff6b8a, 10);
+    const burstColor =
+      method === "melee" ? 0xfff0b2 : method === "nail" ? 0x9be7e0 : 0xff6b8a;
+    this.spawnBurst(burstX, burstY, burstColor, 10);
     this.cameras.main.shake(150, 0.006);
     this.sfx.kill();
     this.updateHud();
@@ -2167,6 +2655,22 @@ export class GrayboxScene extends Phaser.Scene {
     this.timerText.setText(`剩余 ${Math.max(0, this.remainingTime).toFixed(1)}s`);
     this.timerText.setColor(this.remainingTime <= 10 ? "#ff9bab" : "#dff7f4");
     this.bestText.setText(`最佳 ${this.bestScore.toString().padStart(4, "0")}`);
+    const local = this.localPlayer;
+    const def = WEAPON_DEFS[local.weapon];
+    let weaponStatus = "";
+    if (local.weapon === "nailgun") {
+      weaponStatus =
+        local.reloadTimer > 0
+          ? ` · 装填中 ${local.reloadTimer.toFixed(1)}s`
+          : ` · 钉子 ${local.ammo}/${def.maxAmmo}`;
+    } else if (local.weapon === "netgun") {
+      weaponStatus = " · 定身控制";
+    } else if (local.weapon === "fork") {
+      weaponStatus = " · 长距离推击";
+    } else {
+      weaponStatus = " · 短距离击退";
+    }
+    this.weaponText.setText(`工具：${def.name}${weaponStatus} · 收满后 0.15s 内松手可完美释放`);
   }
 
   private findHoveredObject(): GrabObject | null {
@@ -2181,7 +2685,7 @@ export class GrayboxScene extends Phaser.Scene {
     const pointer = this.getPointerWorld();
     let best: GrabObject | null = null;
     let bestDistance = Number.POSITIVE_INFINITY;
-    for (const obj of [this.enemy, this.crate]) {
+    for (const obj of [this.enemy, this.crate, this.anchor]) {
       if (!obj.alive || obj.state !== "free") continue;
       const distance = Phaser.Math.Distance.Between(pointer.x, pointer.y, obj.x, obj.y);
       if (distance <= obj.radius + 14 && distance < bestDistance) {
@@ -2402,6 +2906,7 @@ export class GrayboxScene extends Phaser.Scene {
 
     if (!this.gameOver) {
       this.drawWorldCircle(ground, local.x, local.y, HOOK_RANGE, 0, 0x1f7a8c, 0.22, 1);
+      this.drawWorldCircle(ground, this.anchor.x, this.anchor.y, this.anchor.radius + 6, 0, 0x5ec8df, 0.4, 2);
 
       const pointerWorld = this.getPointerWorld();
       const localAimAngle = this.getPointerAimAngle(local);
@@ -2443,23 +2948,33 @@ export class GrayboxScene extends Phaser.Scene {
       );
     }
 
-    // Melee swing arcs.
+    // Perfect-release window rings, rooted enemy rings, and melee swing arcs.
     for (const player of this.players) {
+      if (player.perfectWindow > 0) {
+        this.drawWorldCircle(ground, player.x, player.y, PLAYER_RADIUS + 9, 0, 0xffd166, 0.9, 2);
+      }
       if (player.meleeAnim <= 0) continue;
       const progress = 1 - player.meleeAnim / MELEE_ANIM;
       const swingAngle = player.meleeAngle - 0.85 + progress * 1.7;
+      const meleeRange = WEAPON_DEFS[player.weapon].melee
+        ? WEAPON_DEFS[player.weapon].range
+        : 56;
+      const arcColor = player.weapon === "fork" ? 0xffb057 : 0xfff0b2;
       this.drawWorldArc(
         ground,
         player.x,
         player.y,
-        56,
+        meleeRange * 0.85,
         swingAngle - 0.55,
         swingAngle + 0.55,
         18,
-        0xfff0b2,
+        arcColor,
         0.85,
         4,
       );
+    }
+    if (this.enemy.alive && this.enemy.rootTime > 0) {
+      this.drawWorldCircle(ground, this.enemy.x, this.enemy.y, this.enemy.radius + 12, 0, 0x9be7e0, 0.8, 2);
     }
 
     // Hook ropes.
@@ -2548,8 +3063,15 @@ export class GrayboxScene extends Phaser.Scene {
       hookHits: this.hookHits,
       kills: this.kills,
       hitsTaken: this.hitsTaken,
+      perfectThrows: this.perfectThrows,
       hookState: local.hookState,
+      hookTarget: local.hookTarget?.kind ?? null,
       enemyBiteWindup: local.enemyBiteWindup,
+      weapon: local.weapon,
+      ammo: local.ammo,
+      reloadTimer: local.reloadTimer,
+      perfectWindow: local.perfectWindow,
+      reelReady: local.reelReady,
       pointer: this.getPointerWorld(),
       transport: this.context.socket?.transport ?? "none",
       player: {
@@ -2571,7 +3093,12 @@ export class GrayboxScene extends Phaser.Scene {
         downed: player.downed,
         reviveProgress: player.reviveProgress,
         hookState: player.hookState,
+        hookTarget: player.hookTarget?.kind ?? null,
         enemyBiteWindup: player.enemyBiteWindup,
+        weapon: player.weapon,
+        ammo: player.ammo,
+        reloadTimer: player.reloadTimer,
+        perfectWindow: player.perfectWindow,
       })),
       enemy: {
         x: this.enemy.x,
@@ -2580,7 +3107,9 @@ export class GrayboxScene extends Phaser.Scene {
         alive: this.enemy.alive,
         hp: this.enemy.hp,
         maxHp: this.enemy.maxHp,
+        rootTime: this.enemy.rootTime,
       },
+      anchor: { x: this.anchor.x, y: this.anchor.y },
       crate: { x: this.crate.x, y: this.crate.y, state: this.crate.state, alive: this.crate.alive },
     };
   }

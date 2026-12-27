@@ -72,6 +72,37 @@ export class Sfx {
     this.tone(170, 0.1, "sawtooth", 0.035, 80);
   }
 
+  forkSwing(): void {
+    this.tone(125, 0.14, "sawtooth", 0.04, 62);
+    this.tone(250, 0.06, "triangle", 0.02, 160, 0.02);
+  }
+
+  nailShot(): void {
+    this.tone(980, 0.035, "square", 0.03, 320);
+  }
+
+  netShot(): void {
+    this.tone(310, 0.12, "triangle", 0.04, 110);
+  }
+
+  netHit(): void {
+    this.tone(220, 0.09, "sine", 0.035, 140);
+    this.tone(140, 0.12, "triangle", 0.02, 80, 0.04);
+  }
+
+  reload(): void {
+    this.tone(260, 0.06, "square", 0.02, 360);
+  }
+
+  switchWeapon(): void {
+    this.tone(480, 0.045, "triangle", 0.025, 620);
+  }
+
+  perfectRelease(): void {
+    this.tone(660, 0.11, "triangle", 0.05, 880);
+    this.tone(990, 0.16, "triangle", 0.04, 1320, 0.07);
+  }
+
   biteWarn(): void {
     this.tone(380, 0.12, "square", 0.03, 540);
   }
