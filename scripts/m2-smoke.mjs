@@ -4,6 +4,8 @@ import path from "node:path";
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const BASE = process.env.BASE_URL ?? "http://127.0.0.1:8788";
 const GUEST_BASE = process.env.GUEST_BASE_URL ?? BASE;
+const ABLY_MODE = process.env.ABLY_MODE === "1";
+const ABLY_OFF_QUERY = ABLY_MODE ? "" : "ably=0";
 
 const launchArgs = [
   "--use-angle=swiftshader",
@@ -27,12 +29,15 @@ for (const [name, page] of [["host", host], ["guest", guest]]) {
   });
 }
 
-await host.goto(`${BASE}/`, { waitUntil: "domcontentloaded", timeout: 45000 });
+await host.goto(`${BASE}/?${ABLY_OFF_QUERY}`, { waitUntil: "domcontentloaded", timeout: 45000 });
 await host.waitForFunction(() => document.querySelector("#lobbyStatus")?.textContent?.includes("已连接"), null, { timeout: 30000 });
 await host.click("#createBtn");
 await host.waitForFunction(() => document.querySelector("#roomCode")?.textContent !== "-----", null, { timeout: 30000 });
 const code = (await host.locator("#roomCode").innerText()).trim();
-await guest.goto(`${GUEST_BASE}/?room=${encodeURIComponent(code)}`, { waitUntil: "domcontentloaded", timeout: 45000 });
+await guest.goto(
+  `${GUEST_BASE}/?room=${encodeURIComponent(code)}${ABLY_OFF_QUERY ? `&${ABLY_OFF_QUERY}` : ""}`,
+  { waitUntil: "domcontentloaded", timeout: 45000 },
+);
 await host.waitForFunction(() => !document.querySelector("#startBtn")?.disabled, null, { timeout: 30000 });
 await guest.waitForSelector("#roomPanel:not([hidden])", { timeout: 20000 });
 await host.click("#startBtn");
@@ -72,32 +77,52 @@ function check(name, ok, detail) {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail === undefined ? "" : `: ${typeof detail === "string" ? detail : JSON.stringify(detail)}`}`);
 }
 
-// 0. Connection path detection: a local or LAN test should select a direct pair.
-await host.waitForFunction(() => window.__hookDebug().icePath !== "none", null, { timeout: 5000 }).catch(() => {});
-await guest.waitForFunction(() => window.__hookDebug().icePath !== "none", null, { timeout: 5000 }).catch(() => {});
-await host.waitForFunction(() => window.__hookDebug().relayRttMs !== null, null, { timeout: 5000 }).catch(() => {});
-await guest.waitForFunction(() => window.__hookDebug().relayRttMs !== null, null, { timeout: 5000 }).catch(() => {});
-const pathInfo = {
-  host: (await debug(host)).icePath,
-  guest: (await debug(guest)).icePath,
-  hostRttMs: (await debug(host)).rttMs,
-  guestRttMs: (await debug(guest)).rttMs,
-  hostRelayRttMs: (await debug(host)).relayRttMs,
-  guestRelayRttMs: (await debug(guest)).relayRttMs,
-};
-check("WebRTC path is detected as direct", pathInfo.host === "direct" && pathInfo.guest === "direct", pathInfo);
-check(
-  "room WebSocket ping RTT is measured",
-  typeof pathInfo.hostRelayRttMs === "number" && typeof pathInfo.guestRelayRttMs === "number",
-  { hostRelayRttMs: pathInfo.hostRelayRttMs, guestRelayRttMs: pathInfo.guestRelayRttMs },
-);
-await guest.waitForFunction(
-  () => document.querySelector("#netMode")?.textContent?.includes("P2P 直连"),
-  null,
-  { timeout: 5000 },
-);
-const directBadge = await guest.locator("#netMode").innerText();
-check("guest badge shows the direct path", directBadge.includes("P2P 直连"), directBadge);
+// 0. Connection path: Ably mode is the low-latency relay; the legacy mode
+// keeps the direct WebRTC path test.
+if (ABLY_MODE) {
+  await host.waitForFunction(() => window.__hookDebug().ablyReady === true, null, { timeout: 20000 });
+  await guest.waitForFunction(() => window.__hookDebug().ablyReady === true, null, { timeout: 20000 });
+  const ablyInfo = {
+    hostReady: (await debug(host)).ablyReady,
+    guestReady: (await debug(guest)).ablyReady,
+    hostRttMs: (await debug(host)).ablyRttMs,
+    guestRttMs: (await debug(guest)).ablyRttMs,
+  };
+  check("Ably relay is connected on both sides", ablyInfo.hostReady && ablyInfo.guestReady, ablyInfo);
+  await guest.waitForFunction(
+    () => document.querySelector("#netMode")?.textContent?.includes("Ably 中转"),
+    null,
+    { timeout: 5000 },
+  );
+  const ablyBadge = await guest.locator("#netMode").innerText();
+  check("guest badge shows the Ably relay", ablyBadge.includes("Ably 中转"), ablyBadge);
+} else {
+  await host.waitForFunction(() => window.__hookDebug().icePath !== "none", null, { timeout: 5000 }).catch(() => {});
+  await guest.waitForFunction(() => window.__hookDebug().icePath !== "none", null, { timeout: 5000 }).catch(() => {});
+  await host.waitForFunction(() => window.__hookDebug().relayRttMs !== null, null, { timeout: 5000 }).catch(() => {});
+  await guest.waitForFunction(() => window.__hookDebug().relayRttMs !== null, null, { timeout: 5000 }).catch(() => {});
+  const pathInfo = {
+    host: (await debug(host)).icePath,
+    guest: (await debug(guest)).icePath,
+    hostRttMs: (await debug(host)).rttMs,
+    guestRttMs: (await debug(guest)).rttMs,
+    hostRelayRttMs: (await debug(host)).relayRttMs,
+    guestRelayRttMs: (await debug(guest)).relayRttMs,
+  };
+  check("WebRTC path is detected as direct", pathInfo.host === "direct" && pathInfo.guest === "direct", pathInfo);
+  check(
+    "room WebSocket ping RTT is measured",
+    typeof pathInfo.hostRelayRttMs === "number" && typeof pathInfo.guestRelayRttMs === "number",
+    { hostRelayRttMs: pathInfo.hostRelayRttMs, guestRelayRttMs: pathInfo.guestRelayRttMs },
+  );
+  await guest.waitForFunction(
+    () => document.querySelector("#netMode")?.textContent?.includes("P2P 直连"),
+    null,
+    { timeout: 5000 },
+  );
+  const directBadge = await guest.locator("#netMode").innerText();
+  check("guest badge shows the direct path", directBadge.includes("P2P 直连"), directBadge);
+}
 
 // 1. Host and guest weapon switching, and the peer's view of it.
 await host.bringToFront();

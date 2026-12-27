@@ -6,4 +6,5 @@ shots/
 *.log
 .secrets/
 .env
+.dev.vars
 

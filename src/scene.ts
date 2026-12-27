@@ -195,6 +195,7 @@ const REMOTE_DIRECT_INTERPOLATION_DELAY_MS = 180;
 const REMOTE_TURN_INTERPOLATION_DELAY_MS = 260;
 const REMOTE_UNKNOWN_INTERPOLATION_DELAY_MS = 220;
 const REMOTE_RELAY_INTERPOLATION_DELAY_MS = 340;
+const REMOTE_ABLY_INTERPOLATION_DELAY_MS = 160;
 const SNAPSHOT_BUFFER_MS = 1000;
 
 interface SnapshotPositions {
@@ -780,7 +781,9 @@ export class GrayboxScene extends Phaser.Scene {
 
     const socket = this.context.socket;
     let delay: number;
-    if (socket?.transport !== "p2p") {
+    if (socket?.ablyReady) {
+      delay = REMOTE_ABLY_INTERPOLATION_DELAY_MS;
+    } else if (socket?.transport !== "p2p") {
       delay = REMOTE_RELAY_INTERPOLATION_DELAY_MS;
     } else if (socket.connectionPath === "turn") {
       delay = REMOTE_TURN_INTERPOLATION_DELAY_MS;
@@ -3104,6 +3107,8 @@ export class GrayboxScene extends Phaser.Scene {
       icePath: this.context.socket?.connectionPath ?? "none",
       rttMs: this.context.socket?.rttMs ?? null,
       relayRttMs: this.context.socket?.relayRttMs ?? null,
+      ablyReady: this.context.socket?.ablyReady ?? false,
+      ablyRttMs: this.context.socket?.ablyRttMs ?? null,
       interpolationUnderruns: this.interpolationUnderruns,
       player: {
         x: local.x,

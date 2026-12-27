@@ -10,11 +10,13 @@
 2. 点“复制邀请链接”，发给朋友；朋友打开链接会自动填房间码并加入。
 3. 两人都在房间后，主机点“开始游戏”。
 
-目前联机链路：Cloudflare Pages + Durable Object Worker；游戏状态优先走 WebRTC 数据通道（P2P 失败时经 TURN），WebSocket 中继兜底。左下角会显示真实链路（P2P 直连 / TURN 中转 / 云端中继）和候选对 RTT；如果主机页面被切到后台，访客端会提示“主机画面暂停”，所以主机请保持窗口在前台。
+目前联机链路：Cloudflare Pages + Durable Object Worker 负责房间与信令；游戏数据走 **Ably** 低延迟中继（WebSocket 优先，遇到只允许 HTTP 的代理时自动回退 Comet/XHR）。未配置 Ably 时回退到旧的 WebRTC（P2P / TURN）+ WebSocket 链路。左下角会显示真实链路（Ably 中转 / P2P 直连 / TURN 中转 / 云端中继）和 RTT；如果主机页面被切到后台，访客端会提示“主机画面暂停”，所以主机请保持窗口在前台。
+
+如果 Ably 连接不上，或者延迟明显高于平时，先检查本机是否开着系统代理 / VPN：有的代理会拦截 WSS，Ably 会自动改用较慢的 Comet 兜底。临时关闭代理（或给 `*.ably.net`、`*.ably.io` 加直连规则）后刷新游戏，Ably 会重新走 WebSocket。可以用 `?ably=0` 强制走旧的 P2P / TURN 链路做对比。
 
 ## 本地运行
 
-需要 Node.js 20+、pnpm 和 Cloudflare 账号（走本地 Wrangler 时需要）。
+需要 Node.js 22+、pnpm 和 Cloudflare 账号（走本地 Wrangler 时需要）。
 
 ```bash
 pnpm install
@@ -29,6 +31,16 @@ pnpm exec wrangler pages dev dist --ip 127.0.0.1 --port 8788 --do ROOM_HUB=RoomH
 
 打开 <http://127.0.0.1:8788/>。`src/main.ts` 会相对当前域名连接 `/ws`，不需要额外环境变量。
 
+要在本地启用 Ably，在项目根目录放一个被 Git 忽略的 `.dev.vars`：
+
+```dotenv
+ABLY_API_KEY=你的AblyAPIKey
+```
+
+生产环境用 `wrangler pages secret put ABLY_API_KEY --project-name hook-game-web` 设置。Key 只保存在服务器端；页面通过 `/config` 判断是否开启 Ably，再通过 `/ably-auth` 拿只能是当前房间频道使用的短期 Token。没有配置这个 Key 时，本地/线上会自动使用旧的 WebRTC + WebSocket 链路。
+
+注意：Ably 当前是 MAU 计费账号时，浏览器端必须使用 `@ably/pubsub-device`，并且连接必须带 `clientId`；不要退回旧 `ably` 包，否则会报“SDK 与 MAU 计费不兼容”。
+
 部署（使用有 Pages / Workers 权限的 Cloudflare API Token）：
 
 ```bash
@@ -37,7 +49,7 @@ pnpm exec wrangler deploy --config worker/wrangler.toml
 pnpm exec wrangler pages deploy --branch main
 ```
 
-TURN 通过 Pages 环境变量 `HF_TOKEN` 获取 Hugging Face / Cloudflare 的临时凭据；未配置时回退到 STUN，再失败则走 WebSocket 中继。
+TURN 只在 Ably 未配置 / 用 `?ably=0` 走旧链路时使用，通过 Pages 环境变量 `HF_TOKEN` 获取 Hugging Face / Cloudflare 的临时凭据；未配置时回退到 STUN，再失败则走 WebSocket 中继。
 
 ## 操作
 
@@ -64,8 +76,9 @@ TURN 通过 Pages 环境变量 `HF_TOKEN` 获取 Hugging Face / Cloudflare 的�
 
 - **2 人房间码联机**：创建/加入房间、邀请链接、主/客机、等待大厅、房主开始游戏。
 - **主机权威**：主机跑游戏模拟；客户端预测自己的移动，远程玩家与物体插值；约 30Hz 快照。
-- **远端平滑**：访客按主机快照的时间戳播放，而不是按到达时间插值；即使 WebRTC 快照成批到达，远端也不会忽停忽跳。缓冲为 P2P 直连 180ms / TURN 260ms / 云端中继 340ms。
-- **链路可观测**：左下角显示 P2P 直连 / TURN 中转 / 云端中继和 RTT；主机画面停止时访客端会显示暂停提示。
+- **远端平滑**：访客按主机快照的时间戳播放，而不是按到达时间插值；即使网络快照成批到达，远端也不会忽停忽跳。缓冲为 Ably 160ms / P2P 直连 180ms / TURN 260ms / 云端中继 340ms。
+- **链路可观测**：左下角显示 Ably 中转 / P2P 直连 / TURN 中转 / 云端中继和 RTT；主机画面停止时访客端会显示暂停提示。
+- **低延迟中继**：Ably 的接入点在新加坡方向，当前客户端使用支持 MAU 计费的 `@ably/pubsub-device`，每个连接有独立 `clientId`；游戏快照、移动输入和访客动作都走同一个房间频道。默认 WebSocket 优先，代理环境自动回退 Comet/XHR。Ably 启用时不并行建立 WebRTC/TURN 连接。
 - **访客攻击手感**：P2 的抛钩、工具攻击和切枪先在本地立即出效果，主机仍负责命中/伤害/得分；动作带点击时位置与当前工具，主机对来访客的近战/射击有少量延迟补偿。
 - **双人角色**：P1 青色、P2 蓝色；共享回收分和团队评级，各自 3 点生命、独立状态与当前工具。
 - **倒地/救援**：0 血倒地，队友在范围内按住 `E`/`F` 约 1.2 秒救起；两人都倒或时间到则结束。
@@ -81,6 +94,7 @@ TURN 通过 Pages 环境变量 `HF_TOKEN` 获取 Hugging Face / Cloudflare 的�
 ## 当前没有做
 
 - 断线重连、匹配大厅、主机迁移、4 人模式。
+- Ably 启用时的“直连 P2P 优先、失败自动切 Ably”自动择优（当前 Ably 就是游戏数据通道；`?ably=0` 可回到 P2P/TURN 旧链路）。
 - M3+ 内容：新地图、更多敌人、压机/尖刺等环境机关、BOSS、波次、升级三选一、商店、分享卡。
 - 正式美术、音乐、手机触屏。
 - 账号、排行榜、PvP、真 3D。
@@ -88,7 +102,7 @@ TURN 通过 Pages 环境变量 `HF_TOKEN` 获取 Hugging Face / Cloudflare 的�
 ## 设计备注
 
 - 客户端：**Phaser 3 + TypeScript + Vite**；2.5D 是伪 3D 投影，不改变碰撞和物理。
-- 联机：**Cloudflare Pages Functions + Durable Object Worker**；客户端通过 `GameSocket` 连接 `/ws`，优先 WebRTC 数据通道，失败回退云中继。
+- 联机：**Cloudflare Pages Functions + Durable Object Worker** 负责房间与信令，**Ably** 负责游戏数据；客户端通过 `GameSocket` 连接 `/ws`。Ably 连接失败时回退到 Cloudflare WebSocket 中继。`functions/ably-auth.js` 用服务器端的 `ABLY_API_KEY` 签发房间级短期 Token；`functions/config.js` 只暴露是否启用 Ably，不暴露 Key。
 - 当前物理仍是自定义 2D 速度和阻力；暂不切 planck.js。
 - 访客本地预测在移动中不做固定距离硬对齐；停下后才会温和收敛。换局用 `roundId` 强制对齐，倒地/复活/受伤等高延迟下方才允许直接校正，避免远程网络下出现瞬移。
 - 主要游戏参数在 `src/scene.ts` 顶部；房间/大厅逻辑在 `src/main.ts`；联机协议在 `src/net.ts`。
@@ -101,8 +115,12 @@ TURN 通过 Pages 环境变量 `HF_TOKEN` 获取 Hugging Face / Cloudflare 的�
 ```bash
 BASE_URL=http://127.0.0.1:8788 GUEST_BASE_URL=http://127.0.0.1:8788 node scripts/online-smoke.mjs
 BASE_URL=http://127.0.0.1:8788 GUEST_BASE_URL=http://127.0.0.1:8788 node scripts/m2-smoke.mjs
+ABLY_MODE=1 BASE_URL=http://127.0.0.1:8788 GUEST_BASE_URL=http://127.0.0.1:8788 node scripts/m2-smoke.mjs
+BASE_URL=http://127.0.0.1:8788 GUEST_BASE_URL=http://127.0.0.1:8788 node scripts/ably-smoke.mjs
 BASE_URL=http://127.0.0.1:8788 GUEST_BASE_URL=http://127.0.0.1:8788 node scripts/net-jitter.mjs
 ```
+
+本地有 `.dev.vars` 时默认会启用 Ably；默认的 `m2-smoke` 会用 `?ably=0` 走旧的 P2P/TURN 路径，`ABLY_MODE=1` 才验证 Ably 路径。PowerShell 下把 `ABLY_MODE=1` 写在前面的写法换成先执行 `$env:ABLY_MODE='1'`。
 
 单机脚本可以用 `GAME_URL=http://127.0.0.1:8788/?solo=1` 跑在 Pages 上：
 
@@ -113,7 +131,9 @@ GAME_URL=http://127.0.0.1:8788/?solo=1 node scripts/death.mjs
 GAME_URL=http://127.0.0.1:8788/?solo=1 node scripts/bite.mjs
 ```
 
-`scripts/m2-smoke.mjs` 覆盖：链路探测与角标、双端工具切换同步、主/客机锚点自拉、完美释放、射钉枪破壳与补刀、R 装填、网枪定身、访客工具的命中与同步，以及主机画面停止时的访客提示。
+`scripts/m2-smoke.mjs` 覆盖：链路探测与角标、双端工具切换同步、主/客机锚点自拉、完美释放、射钉枪破壳与补刀、R 装填、网枪定身、访客工具的命中与同步，以及主机画面停止时的访客提示。`ABLY_MODE=1` 时把链路检查切换为 Ably。
+
+`scripts/ably-smoke.mjs` 覆盖：双端 Ably 在开局前连接、窗口角标、主机快照到访客、访客移动输入到主机、访客切枪动作到主机、Ably RTT 测量。
 
 `scripts/net-jitter.mjs` 会把主机的快照人为压成 120ms 一次的突发批次，再检查访客端远端玩家的逐帧位移：用于防止“收到一片、停一下、再跳一下”的插值退化。
 

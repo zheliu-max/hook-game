@@ -1,3 +1,5 @@
+import { createClient, type PubSubClient, type RealtimeChannel } from "@ably/pubsub-device";
+
 export type GameMode = "solo" | "host" | "guest";
 export type WeaponId = "crowbar" | "fork" | "nailgun" | "netgun";
 
@@ -27,6 +29,8 @@ export class GameSocket {
   rttMs: number | null = null;
   relayRttMs: number | null = null;
   lastSnapshotAt: number | null = null;
+  ablyReady = false;
+  ablyRttMs: number | null = null;
 
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Set<GameSocketHandler>>();
@@ -49,6 +53,11 @@ export class GameSocket {
   private slowTurnSamples = 0;
   private readonly allowRelayFallback =
     new URLSearchParams(window.location.search).get("relayFallback") === "1";
+  private ably: PubSubClient | null = null;
+  private ablyChannel: RealtimeChannel | null = null;
+  private ablyRoomCode: string | null = null;
+  private ablySubscribed = false;
+  private ablyPingTimer: number | null = null;
 
   constructor() {
     this.connectTimer = window.setTimeout(() => this.connect(), 0);
@@ -60,6 +69,133 @@ export class GameSocket {
     return this.stateChannel?.readyState === "open" && this.inputChannel?.readyState === "open"
       ? "p2p"
       : "relay";
+  }
+
+  /**
+   * Connect the room-scoped, low-latency Ably relay. Direct WebRTC used to be
+   * the only game transport; Ably becomes the game-data transport when
+   * configured, while the Cloudflare WebSocket remains the room/signaling
+   * channel and the fallback.
+   */
+  enableAbly(roomCode: string): void {
+    const normalized = roomCode.trim().toUpperCase();
+    if (!/^[A-Z0-9]{5}$/.test(normalized)) return;
+    if (this.ablyRoomCode === normalized && this.ably) return;
+    this.disableAbly();
+    this.ablyRoomCode = normalized;
+
+    try {
+      const clientId =
+        typeof crypto.randomUUID === "function"
+          ? `hook-${crypto.randomUUID()}`
+          : `hook-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      const ably = createClient({
+        authUrl: new URL("/ably-auth", window.location.origin).toString(),
+        authMethod: "GET",
+        authParams: { room: normalized },
+        clientId,
+        echoMessages: false,
+        transports: ["web_socket", "comet", "xhr_polling"],
+      });
+      this.ably = ably;
+      ably.connection.on((stateChange) => {
+        if (this.ably !== ably) return;
+        this.ablyReady = stateChange.current === "connected" && this.ablySubscribed;
+      });
+
+      const channel = ably.channels.get(`hook-game:${normalized}`);
+      this.ablyChannel = channel;
+      void channel
+        .subscribe((message) => {
+          if (this.ablyChannel !== channel || !message?.name) return;
+          if (message.name === "snapshot") {
+            this.lastSnapshotAt = performance.now();
+          }
+          if (
+            message.name === "snapshot" ||
+            message.name === "guestInput" ||
+            message.name === "guestAction" ||
+            message.name === "guestResetRequest"
+          ) {
+            this.dispatch(message.name, message.data);
+          }
+        })
+        .then(() => {
+          if (this.ably !== ably) return;
+          this.ablySubscribed = true;
+          if (ably.connection.state === "connected") {
+            this.ablyReady = true;
+            this.startAblyPing();
+          }
+        })
+        .catch(() => {
+          if (this.ably === ably) {
+            this.ablyReady = false;
+            this.ablySubscribed = false;
+          }
+        });
+    } catch {
+      this.disableAbly();
+    }
+  }
+
+  private startAblyPing(): void {
+    void this.pingAbly();
+    if (this.ablyPingTimer !== null) return;
+    this.ablyPingTimer = window.setInterval(() => {
+      void this.pingAbly();
+    }, 2000);
+  }
+
+  private async pingAbly(): Promise<void> {
+    const ably = this.ably;
+    if (!ably || !this.ablyReady) return;
+    try {
+      this.ablyRttMs = await ably.connection.ping();
+    } catch {
+      // The room fallback remains available if the heartbeat fails.
+    }
+  }
+
+  private disableAbly(): void {
+    if (this.ablyPingTimer !== null) {
+      window.clearInterval(this.ablyPingTimer);
+      this.ablyPingTimer = null;
+    }
+    const ably = this.ably;
+    const channel = this.ablyChannel;
+    this.ably = null;
+    this.ablyChannel = null;
+    this.ablyRoomCode = null;
+    this.ablySubscribed = false;
+    this.ablyReady = false;
+    this.ablyRttMs = null;
+    try {
+      channel?.unsubscribe();
+    } catch {
+      // The channel may already be detached.
+    }
+    try {
+      ably?.close();
+    } catch {
+      // Closing is best-effort.
+    }
+  }
+
+  private sendViaWebSocket(event: string, data: unknown): void {
+    const socket = this.ws;
+    if (!this.connected || !socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: "emit", id: null, event, data }));
+  }
+
+  private publishAbly(event: string, data: unknown): boolean {
+    const channel = this.ablyChannel;
+    if (!channel || !this.ablyReady) return false;
+    const name = event === "hostSnapshot" ? "snapshot" : event;
+    void channel.publish(name, data).catch(() => {
+      this.sendViaWebSocket(event, data);
+    });
+    return true;
   }
 
   private startRelayPing(): void {
@@ -174,7 +310,16 @@ export class GameSocket {
       ack = args.pop() as (data: any) => void;
     }
     const data = args.length === 0 ? null : args.length === 1 ? args[0] : args;
-    if (event === "leaveRoom") this.closePeer();
+    if (event === "leaveRoom") {
+      this.closePeer();
+      this.disableAbly();
+    }
+    const gameEvent =
+      event === "hostSnapshot" ||
+      event === "guestInput" ||
+      event === "guestAction" ||
+      event === "guestResetRequest";
+    if (gameEvent && this.ablyReady && this.publishAbly(event, data)) return this;
     const socket = this.ws;
     if (!this.connected || !socket || socket.readyState !== WebSocket.OPEN) {
       if (ack) window.setTimeout(() => ack({ ok: false, error: "尚未连接房间服务器" }), 0);
@@ -209,6 +354,7 @@ export class GameSocket {
     this.lastSnapshotAt = null;
     this.failPendingAcks();
     this.closePeer();
+    this.disableAbly();
     this.ws?.close();
     this.ws = null;
     this.connected = false;
@@ -226,6 +372,9 @@ export class GameSocket {
 
   private async startPeer(isHost: boolean): Promise<void> {
     if (typeof RTCPeerConnection === "undefined") return;
+    // Ably is the low-latency game transport now. Do not keep a parallel TURN
+    // allocation open; the Cloudflare WebSocket remains the fallback.
+    if (this.ablyRoomCode !== null) return;
     const role = isHost ? "host" : "guest";
     if (this.peer && this.peerRole === role) return;
     if (this.peer) this.closePeer();
@@ -526,6 +675,7 @@ export class GameSocket {
         }
         if (message.event === "roomClosed" || message.event === "peerLeft") {
           this.closePeer();
+          this.disableAbly();
         }
         if (message.event === "snapshot") {
           this.lastSnapshotAt = performance.now();

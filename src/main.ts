@@ -41,6 +41,27 @@ let localIsHost = false;
 let gameStarted = false;
 let activeGameMode: GameMode | null = null;
 let autoJoinAttempted = false;
+let ablyConfigPromise: Promise<boolean> | null = null;
+const ablyDisabledByParam = params.get("ably") === "0";
+
+function getAblyConfig(): Promise<boolean> {
+  if (ablyDisabledByParam) return Promise.resolve(false);
+  if (!ablyConfigPromise) {
+    ablyConfigPromise = fetch("/config", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((payload: { ably?: boolean } | null) => Boolean(payload?.ably))
+      .catch(() => false);
+  }
+  return ablyConfigPromise;
+}
+
+function prepareAblyForRoom(roomCode: string): void {
+  void getAblyConfig().then((enabled) => {
+    if (enabled && currentRoom?.code === roomCode && socket) {
+      socket.enableAbly(roomCode);
+    }
+  });
+}
 
 function setStatus(text: string, kind: "" | "ok" | "error" = ""): void {
   lobbyStatus.textContent = text;
@@ -190,6 +211,7 @@ function joinRoom(code: string): void {
       currentRoom = response.room;
       localIsHost = response.room.hostId === socket?.id;
       updateLobbyUi();
+      prepareAblyForRoom(currentRoom.code);
       setStatus("已加入房间，等待主机开始。", "ok");
     } else {
       setStatus(response?.error ?? "加入失败。", "error");
@@ -201,6 +223,7 @@ function connectSocket(): void {
   if (socket) return;
   setStatus("正在连接房间服务器…");
   socket = new GameSocket();
+  (window as unknown as { __hookSocket?: GameSocket }).__hookSocket = socket;
 
   socket.on("connect", () => {
     setStatus("已连接房间服务器。", "ok");
@@ -228,17 +251,22 @@ function connectSocket(): void {
       currentRoom = room;
       localIsHost = room.hostId === socket?.id;
       updateLobbyUi();
+      prepareAblyForRoom(room.code);
     }
   });
 
-  socket.on("startGame", () => {
+  socket.on("startGame", async () => {
     if (!currentRoom || gameStarted) return;
+    const roomCode = currentRoom.code;
+    if (await getAblyConfig() && currentRoom?.code === roomCode && socket) {
+      socket.enableAbly(roomCode);
+    }
     socket?.beginPeer(localIsHost);
     updateLobbyUi();
     startGame({
       mode: localIsHost ? "host" : "guest",
       socket: socket ?? undefined,
-      roomCode: currentRoom.code,
+      roomCode,
       localIndex: localIsHost ? 0 : 1,
     });
   });
@@ -275,6 +303,14 @@ function updateNetModeUi(): void {
   if (staleHost) {
     netMode.textContent = "主机画面暂停 · 请保持主机窗口在前台";
     netMode.dataset.mode = "stale";
+    return;
+  }
+  if (socket.ablyReady) {
+    netMode.textContent =
+      socket.ablyRttMs !== null
+        ? `Ably 中转 · ${Math.round(socket.ablyRttMs)}ms`
+        : "Ably 中转";
+    netMode.dataset.mode = "ably";
     return;
   }
   if (transport === "p2p") {
@@ -330,6 +366,7 @@ function bindUi(): void {
         currentRoom = response.room;
         localIsHost = true;
         updateLobbyUi();
+        prepareAblyForRoom(currentRoom.code);
         setStatus("房间已创建，等待队友加入。", "ok");
       } else {
         setStatus(response?.error ?? "创建失败。", "error");
