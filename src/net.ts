@@ -6,6 +6,7 @@ const ICE_SERVERS: RTCIceServer[] = [
   {
     urls: [
       "stun:stun.cloudflare.com:3478",
+      "stun:stun.cloudflare.com:53",
       "stun:stun.qq.com:3478",
       "stun:stun.miwifi.com:3478",
       "stun:stun.l.google.com:19302",
@@ -36,9 +37,12 @@ export class GameSocket {
   private inputChannel: RTCDataChannel | null = null;
   private peerRole: "host" | "guest" | null = null;
   private pendingCandidates: RTCIceCandidateInit[] = [];
+  private peerPromise: Promise<RTCPeerConnection> | null = null;
+  private iceServersPromise: Promise<RTCIceServer[]> | null = null;
 
   constructor() {
     this.connectTimer = window.setTimeout(() => this.connect(), 0);
+    void this.loadIceServers();
   }
 
   /** "p2p" once both WebRTC game channels are open; otherwise the relay is used. */
@@ -110,12 +114,16 @@ export class GameSocket {
    * are open and fall back to the relay if they close.
    */
   beginPeer(isHost: boolean): void {
+    void this.startPeer(isHost).catch(() => {});
+  }
+
+  private async startPeer(isHost: boolean): Promise<void> {
     if (typeof RTCPeerConnection === "undefined") return;
     const role = isHost ? "host" : "guest";
     if (this.peer && this.peerRole === role) return;
     if (this.peer) this.closePeer();
     this.peerRole = role;
-    const peer = this.ensurePeer();
+    const peer = await this.ensurePeer();
     if (!isHost) return;
 
     try {
@@ -138,9 +146,40 @@ export class GameSocket {
       .catch(() => {});
   }
 
-  private ensurePeer(): RTCPeerConnection {
+  private ensurePeer(): Promise<RTCPeerConnection> {
+    if (this.peer) return Promise.resolve(this.peer);
+    if (!this.peerPromise) {
+      this.peerPromise = this.createPeer().finally(() => {
+        this.peerPromise = null;
+      });
+    }
+    return this.peerPromise;
+  }
+
+  private loadIceServers(): Promise<RTCIceServer[]> {
+    if (!this.iceServersPromise) {
+      this.iceServersPromise = fetch("/turn", { cache: "no-store" })
+        .then(async (response) => {
+          if (!response.ok) return ICE_SERVERS;
+          const payload = (await response.json()) as { iceServers?: RTCIceServer[] };
+          return Array.isArray(payload.iceServers) && payload.iceServers.length
+            ? payload.iceServers
+            : ICE_SERVERS;
+        })
+        .catch(() => ICE_SERVERS);
+    }
+    return this.iceServersPromise;
+  }
+
+  private async createPeer(): Promise<RTCPeerConnection> {
+    const iceServers = await this.loadIceServers();
+    if (this.peerRole === null) throw new Error("Peer setup was cancelled");
     if (this.peer) return this.peer;
-    const peer = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const forceRelay = new URLSearchParams(window.location.search).get("ice") === "relay";
+    const peer = new RTCPeerConnection({
+      iceServers,
+      iceTransportPolicy: forceRelay ? "relay" : "all",
+    });
     this.peer = peer;
 
     peer.onicecandidate = (event) => {
@@ -169,7 +208,7 @@ export class GameSocket {
     if (signal.kind === "offer") {
       if (this.peerRole === "host") return;
       this.peerRole = "guest";
-      const peer = this.ensurePeer();
+      const peer = await this.ensurePeer();
       await peer.setRemoteDescription(signal.sdp);
       await this.flushPendingCandidates();
       const answer = await peer.createAnswer();
