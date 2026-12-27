@@ -72,6 +72,24 @@ function check(name, ok, detail) {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail === undefined ? "" : `: ${typeof detail === "string" ? detail : JSON.stringify(detail)}`}`);
 }
 
+// 0. Connection path detection: a local or LAN test should select a direct pair.
+await host.waitForFunction(() => window.__hookDebug().icePath !== "none", null, { timeout: 5000 }).catch(() => {});
+await guest.waitForFunction(() => window.__hookDebug().icePath !== "none", null, { timeout: 5000 }).catch(() => {});
+const pathInfo = {
+  host: (await debug(host)).icePath,
+  guest: (await debug(guest)).icePath,
+  hostRttMs: (await debug(host)).rttMs,
+  guestRttMs: (await debug(guest)).rttMs,
+};
+check("WebRTC path is detected as direct", pathInfo.host === "direct" && pathInfo.guest === "direct", pathInfo);
+await guest.waitForFunction(
+  () => document.querySelector("#netMode")?.textContent?.includes("P2P 直连"),
+  null,
+  { timeout: 5000 },
+);
+const directBadge = await guest.locator("#netMode").innerText();
+check("guest badge shows the direct path", directBadge.includes("P2P 直连"), directBadge);
+
 // 1. Host and guest weapon switching, and the peer's view of it.
 await host.bringToFront();
 await host.keyboard.press("q");
@@ -263,6 +281,27 @@ const guestNetResult = await debug(host);
 check("guest net gun attack roots the enemy", guestNetResult.enemy.rootTime > 0, {
   rootTime: guestNetResult.enemy.rootTime,
 });
+
+// 8. A stalled host (for example, the host tab was moved to the background)
+// should leave a visible explanation on the guest instead of a silent freeze.
+await host.evaluate(() => {
+  window.__hookScene.paused = true;
+});
+await guest.waitForFunction(
+  () => document.querySelector("#netMode")?.textContent?.includes("主机画面暂停"),
+  null,
+  { timeout: 6000 },
+);
+const staleLabel = await guest.locator("#netMode").innerText();
+check("guest warns when host frames stop", staleLabel.includes("主机画面暂停"), staleLabel);
+await host.evaluate(() => {
+  window.__hookScene.paused = false;
+});
+await guest.waitForFunction(
+  () => !document.querySelector("#netMode")?.textContent?.includes("主机画面暂停"),
+  null,
+  { timeout: 6000 },
+).catch(() => {});
 
 const summary = { code, checks, errors };
 console.log(JSON.stringify(summary, null, 2));

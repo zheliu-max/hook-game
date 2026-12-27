@@ -10,7 +10,7 @@
 2. 点“复制邀请链接”，发给朋友；朋友打开链接会自动填房间码并加入。
 3. 两人都在房间后，主机点“开始游戏”。
 
-目前联机链路：Cloudflare Pages + Durable Object Worker；游戏状态优先走 WebRTC 数据通道（P2P 失败时经 TURN），WebSocket 中继兜底。左下角会显示当前链路。
+目前联机链路：Cloudflare Pages + Durable Object Worker；游戏状态优先走 WebRTC 数据通道（P2P 失败时经 TURN），WebSocket 中继兜底。左下角会显示真实链路（P2P 直连 / TURN 中转 / 云端中继）和候选对 RTT；如果主机页面被切到后台，访客端会提示“主机画面暂停”，所以主机请保持窗口在前台。
 
 ## 本地运行
 
@@ -64,6 +64,8 @@ TURN 通过 Pages 环境变量 `HF_TOKEN` 获取 Hugging Face / Cloudflare 的�
 
 - **2 人房间码联机**：创建/加入房间、邀请链接、主/客机、等待大厅、房主开始游戏。
 - **主机权威**：主机跑游戏模拟；客户端预测自己的移动，远程玩家与物体插值；约 30Hz 快照。
+- **远端平滑**：访客按主机快照的时间戳播放，而不是按到达时间插值；即使 WebRTC 快照成批到达，远端也不会忽停忽跳。缓冲为 P2P 直连 180ms / TURN 260ms / 云端中继 340ms。
+- **链路可观测**：左下角显示 P2P 直连 / TURN 中转 / 云端中继和 RTT；主机画面停止时访客端会显示暂停提示。
 - **访客攻击手感**：P2 的抛钩、工具攻击和切枪先在本地立即出效果，主机仍负责命中/伤害/得分；动作带点击时位置与当前工具，主机对来访客的近战/射击有少量延迟补偿。
 - **双人角色**：P1 青色、P2 蓝色；共享回收分和团队评级，各自 3 点生命、独立状态与当前工具。
 - **倒地/救援**：0 血倒地，队友在范围内按住 `E`/`F` 约 1.2 秒救起；两人都倒或时间到则结束。
@@ -99,6 +101,7 @@ TURN 通过 Pages 环境变量 `HF_TOKEN` 获取 Hugging Face / Cloudflare 的�
 ```bash
 BASE_URL=http://127.0.0.1:8788 GUEST_BASE_URL=http://127.0.0.1:8788 node scripts/online-smoke.mjs
 BASE_URL=http://127.0.0.1:8788 GUEST_BASE_URL=http://127.0.0.1:8788 node scripts/m2-smoke.mjs
+BASE_URL=http://127.0.0.1:8788 GUEST_BASE_URL=http://127.0.0.1:8788 node scripts/net-jitter.mjs
 ```
 
 单机脚本可以用 `GAME_URL=http://127.0.0.1:8788/?solo=1` 跑在 Pages 上：
@@ -110,7 +113,9 @@ GAME_URL=http://127.0.0.1:8788/?solo=1 node scripts/death.mjs
 GAME_URL=http://127.0.0.1:8788/?solo=1 node scripts/bite.mjs
 ```
 
-`scripts/m2-smoke.mjs` 覆盖：双端工具切换同步、主/客机锚点自拉、完美释放、射钉枪破壳与补刀、R 装填、网枪定身，以及访客工具的命中与同步。
+`scripts/m2-smoke.mjs` 覆盖：链路探测与角标、双端工具切换同步、主/客机锚点自拉、完美释放、射钉枪破壳与补刀、R 装填、网枪定身、访客工具的命中与同步，以及主机画面停止时的访客提示。
+
+`scripts/net-jitter.mjs` 会把主机的快照人为压成 120ms 一次的突发批次，再检查访客端远端玩家的逐帧位移：用于防止“收到一片、停一下、再跳一下”的插值退化。
 
 ## 下一步
 

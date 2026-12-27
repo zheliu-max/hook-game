@@ -327,6 +327,16 @@ body {
   border-color: rgba(127, 227, 161, 0.55);
 }
 
+.net-mode[data-mode="turn"] {
+  color: #ffb057;
+  border-color: rgba(255, 176, 87, 0.55);
+}
+
+.net-mode[data-mode="stale"] {
+  color: #ff9bab;
+  border-color: rgba(255, 155, 171, 0.55);
+}
+
 @media (max-width: 560px) {
   .lobby {
     padding: 14px;

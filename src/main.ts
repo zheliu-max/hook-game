@@ -75,8 +75,8 @@ function updateLobbyUi(): void {
 
     if (localIsHost) {
       roomHint.textContent = currentRoom.guestId
-        ? "两名玩家都到齐了，点“开始游戏”。"
-        : "把邀请链接发给朋友；他加入后，点“开始游戏”。";
+        ? "两名玩家都到齐了，点“开始游戏”。开始后请保持主机页面在前台。"
+        : "把邀请链接发给朋友；他加入后，点“开始游戏”。开始后请保持主机页面在前台。";
     } else {
       roomHint.textContent = "已加入房间，等待主机开始游戏。";
     }
@@ -268,8 +268,34 @@ function updateNetModeUi(): void {
   }
   const transport = socket.transport;
   netMode.hidden = false;
-  netMode.textContent = transport === "p2p" ? "P2P 直连" : "云端中继";
-  netMode.dataset.mode = transport;
+  const staleHost =
+    activeGameMode === "guest" &&
+    socket.lastSnapshotAt !== null &&
+    performance.now() - socket.lastSnapshotAt > 1500;
+  if (staleHost) {
+    netMode.textContent = "主机画面暂停 · 请保持主机窗口在前台";
+    netMode.dataset.mode = "stale";
+    return;
+  }
+  if (transport === "p2p") {
+    const path = socket.connectionPath;
+    let label = "WebRTC 连接";
+    let mode = "p2p";
+    if (path === "turn") {
+      label = "TURN 中转";
+      mode = "turn";
+    } else if (path === "direct") {
+      label = "P2P 直连";
+    }
+    if (socket.rttMs !== null) {
+      label += ` · ${Math.round(socket.rttMs)}ms`;
+    }
+    netMode.textContent = label;
+    netMode.dataset.mode = mode;
+  } else {
+    netMode.textContent = "云端中继";
+    netMode.dataset.mode = transport;
+  }
 }
 
 function bindUi(): void {

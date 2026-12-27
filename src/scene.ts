@@ -191,8 +191,10 @@ const REVIVE_TIME = 1.2;
 const MELEE_ANIM = 0.16;
 const HOOK_PREDICTION_TIMEOUT = 2.5;
 const SNAPSHOT_INTERVAL = 1 / 30;
-const REMOTE_INTERPOLATION_DELAY_MS = 120;
-const REMOTE_RELAY_INTERPOLATION_DELAY_MS = 250;
+const REMOTE_DIRECT_INTERPOLATION_DELAY_MS = 180;
+const REMOTE_TURN_INTERPOLATION_DELAY_MS = 260;
+const REMOTE_UNKNOWN_INTERPOLATION_DELAY_MS = 220;
+const REMOTE_RELAY_INTERPOLATION_DELAY_MS = 340;
 const SNAPSHOT_BUFFER_MS = 1000;
 
 interface SnapshotPositions {
@@ -287,6 +289,8 @@ export class GrayboxScene extends Phaser.Scene {
   private guestHookPredictionTravel = 0;
   private snapshotAccumulator = 0;
   private inputAccumulator = 0;
+  private hostClockOffset: number | null = null;
+  private interpolationUnderruns = 0;
   private networkCleanup: Array<() => void> = [];
 
   private enemy: GrabObject = {
@@ -745,6 +749,14 @@ export class GrayboxScene extends Phaser.Scene {
       }
     }
     const now = performance.now();
+    const clockSample = snapshot.t - now;
+    if (this.hostClockOffset === null) {
+      this.hostClockOffset = clockSample;
+    } else {
+      // Smooth out network-delivery jitter. The estimate is intentionally
+      // based on the host's snapshot timestamps, not on when packets arrived.
+      this.hostClockOffset += (clockSample - this.hostClockOffset) * 0.05;
+    }
     this.snapshotBuffer.push({ receivedAt: now, snapshot });
     while (
       this.snapshotBuffer.length > 1 &&
@@ -757,31 +769,46 @@ export class GrayboxScene extends Phaser.Scene {
 
   /**
    * Guests render remote actors slightly in the past and interpolate between
-   * snapshots. This trades a small amount of latency for smooth 60 fps motion
-   * and avoids the 30 Hz step/jitter that is visible over a WAN connection.
+   * snapshots. The playback clock is based on the host's snapshot timestamps,
+   * not local arrival times: network bursts would otherwise compress several
+   * host frames into the same instant and make remote actors pause/jump even
+   * over a healthy P2P link.
    */
   private getInterpolatedRemotePositions(): SnapshotPositions | null {
     const buffer = this.snapshotBuffer;
     if (buffer.length === 0) return null;
 
-    const isPeer = this.context.socket?.transport === "p2p";
-    const delay = isPeer ? REMOTE_INTERPOLATION_DELAY_MS : REMOTE_RELAY_INTERPOLATION_DELAY_MS;
-    const renderAt = performance.now() - delay;
-    if (buffer.length === 1 || renderAt <= buffer[0].receivedAt) {
+    const socket = this.context.socket;
+    let delay: number;
+    if (socket?.transport !== "p2p") {
+      delay = REMOTE_RELAY_INTERPOLATION_DELAY_MS;
+    } else if (socket.connectionPath === "turn") {
+      delay = REMOTE_TURN_INTERPOLATION_DELAY_MS;
+    } else if (socket.connectionPath === "direct") {
+      delay = REMOTE_DIRECT_INTERPOLATION_DELAY_MS;
+    } else {
+      delay = REMOTE_UNKNOWN_INTERPOLATION_DELAY_MS;
+    }
+    if (this.hostClockOffset === null) {
+      return positionsFromSnapshot(buffer[buffer.length - 1].snapshot);
+    }
+    const renderHostTime = performance.now() + this.hostClockOffset - delay;
+    if (buffer.length === 1 || renderHostTime <= buffer[0].snapshot.t) {
       return positionsFromSnapshot(buffer[0].snapshot);
     }
 
     const last = buffer[buffer.length - 1];
-    if (renderAt >= last.receivedAt) {
+    if (renderHostTime >= last.snapshot.t) {
+      this.interpolationUnderruns += 1;
       return positionsFromSnapshot(last.snapshot);
     }
 
     for (let index = 1; index < buffer.length; index += 1) {
-      if (renderAt <= buffer[index].receivedAt) {
+      if (renderHostTime <= buffer[index].snapshot.t) {
         const before = buffer[index - 1];
         const after = buffer[index];
-        const span = after.receivedAt - before.receivedAt;
-        const alpha = span > 0 ? (renderAt - before.receivedAt) / span : 1;
+        const span = after.snapshot.t - before.snapshot.t;
+        const alpha = span > 0 ? (renderHostTime - before.snapshot.t) / span : 1;
         return interpolatePositions(before.snapshot, after.snapshot, alpha);
       }
     }
@@ -3074,6 +3101,9 @@ export class GrayboxScene extends Phaser.Scene {
       reelReady: local.reelReady,
       pointer: this.getPointerWorld(),
       transport: this.context.socket?.transport ?? "none",
+      icePath: this.context.socket?.connectionPath ?? "none",
+      rttMs: this.context.socket?.rttMs ?? null,
+      interpolationUnderruns: this.interpolationUnderruns,
       player: {
         x: local.x,
         y: local.y,

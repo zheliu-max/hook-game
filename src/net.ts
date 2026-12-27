@@ -23,6 +23,9 @@ const ICE_SERVERS: RTCIceServer[] = [
 export class GameSocket {
   connected = false;
   id: string | null = null;
+  connectionPath: "direct" | "turn" | "none" = "none";
+  rttMs: number | null = null;
+  lastSnapshotAt: number | null = null;
 
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Set<GameSocketHandler>>();
@@ -40,6 +43,7 @@ export class GameSocket {
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private peerPromise: Promise<RTCPeerConnection> | null = null;
   private iceServersPromise: Promise<RTCIceServer[]> | null = null;
+  private pathTimer: number | null = null;
 
   constructor() {
     this.connectTimer = window.setTimeout(() => this.connect(), 0);
@@ -51,6 +55,57 @@ export class GameSocket {
     return this.stateChannel?.readyState === "open" && this.inputChannel?.readyState === "open"
       ? "p2p"
       : "relay";
+  }
+
+  private startPathTracking(): void {
+    if (this.pathTimer !== null) return;
+    this.pathTimer = window.setInterval(() => {
+      void this.refreshConnectionPath();
+    }, 1000);
+    void this.refreshConnectionPath();
+  }
+
+  private async refreshConnectionPath(): Promise<void> {
+    const peer = this.peer;
+    if (!peer || peer.connectionState === "closed") return;
+    try {
+      const stats = await peer.getStats();
+      const candidates = new Map<string, any>();
+      let selected: any = null;
+      let fallback: any = null;
+      stats.forEach((report: any) => {
+        if (report.type === "local-candidate" || report.type === "remote-candidate") {
+          candidates.set(report.id, report);
+        } else if (report.type === "candidate-pair") {
+          if (report.state === "succeeded" && Number.isFinite(report.currentRoundTripTime)) {
+            fallback = report;
+          }
+          if ((report.selected || report.nominated) && report.state === "succeeded") {
+            if (!selected || (report.selected && !selected.selected)) selected = report;
+          }
+        }
+      });
+      const pair = selected ?? fallback;
+      if (!pair) return;
+      const local = candidates.get(pair.localCandidateId);
+      const remote = candidates.get(pair.remoteCandidateId);
+      if (local?.candidateType === "relay" || remote?.candidateType === "relay") {
+        this.connectionPath = "turn";
+      } else if (local && remote) {
+        this.connectionPath = "direct";
+      }
+      if (Number.isFinite(pair.currentRoundTripTime)) {
+        this.rttMs = Math.max(0, (pair.currentRoundTripTime as number) * 1000);
+      } else if (
+        Number.isFinite(pair.totalRoundTripTime) &&
+        Number.isFinite(pair.responsesReceived) &&
+        pair.responsesReceived > 0
+      ) {
+        this.rttMs = Math.max(0, ((pair.totalRoundTripTime as number) / (pair.responsesReceived as number)) * 1000);
+      }
+    } catch {
+      // getStats is diagnostic only; a failure must not disturb the connection.
+    }
   }
 
   on(event: string, handler: GameSocketHandler): this {
@@ -124,6 +179,7 @@ export class GameSocket {
     if (this.peer && this.peerRole === role) return;
     if (this.peer) this.closePeer();
     this.peerRole = role;
+    this.lastSnapshotAt = null;
     const peer = await this.ensurePeer();
     if (!isHost) return;
 
@@ -182,6 +238,7 @@ export class GameSocket {
       iceTransportPolicy: forceRelay ? "relay" : "all",
     });
     this.peer = peer;
+    this.startPathTracking();
 
     peer.onicecandidate = (event) => {
       if (!event.candidate) return;
@@ -286,6 +343,9 @@ export class GameSocket {
       return;
     }
     if (!message || typeof message.event !== "string") return;
+    if (message.event === "snapshot") {
+      this.lastSnapshotAt = performance.now();
+    }
     if (
       message.event === "snapshot" ||
       message.event === "guestInput" ||
@@ -330,11 +390,18 @@ export class GameSocket {
     const peer = this.peer;
     const state = this.stateChannel;
     const input = this.inputChannel;
+    if (this.pathTimer !== null) {
+      window.clearInterval(this.pathTimer);
+      this.pathTimer = null;
+    }
     this.peer = null;
     this.stateChannel = null;
     this.inputChannel = null;
     this.peerRole = null;
     this.pendingCandidates = [];
+    this.connectionPath = "none";
+    this.rttMs = null;
+    this.lastSnapshotAt = null;
     try {
       state?.close();
     } catch {
@@ -406,6 +473,9 @@ export class GameSocket {
         }
         if (message.event === "roomClosed" || message.event === "peerLeft") {
           this.closePeer();
+        }
+        if (message.event === "snapshot") {
+          this.lastSnapshotAt = performance.now();
         }
         this.dispatch(message.event, message.data);
       }
