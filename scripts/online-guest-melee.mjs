@@ -21,7 +21,7 @@ for (const [name, page] of [["host", host], ["guest", guest]]) {
   });
 }
 
-await host.goto(`${BASE}/`, { waitUntil: "domcontentloaded" });
+await host.goto(`${BASE}/?online=1`, { waitUntil: "domcontentloaded" });
 await host.waitForFunction(() => document.querySelector("#lobbyStatus")?.textContent?.includes("已连接"), null, { timeout: 20000 });
 await host.click("#createBtn");
 await host.waitForFunction(() => document.querySelector("#roomCode")?.textContent !== "-----", null, { timeout: 20000 });

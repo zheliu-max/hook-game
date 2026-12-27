@@ -22,7 +22,7 @@ for (const [name, page] of [["host", host], ["guest", guest]]) {
   });
 }
 
-await host.goto(`${BASE}/`, { waitUntil: "domcontentloaded", timeout: 45000 });
+await host.goto(`${BASE}/?online=1`, { waitUntil: "domcontentloaded", timeout: 45000 });
 await host.waitForFunction(() => document.querySelector("#lobbyStatus")?.textContent?.includes("已连接"), null, { timeout: 30000 });
 await host.click("#createBtn");
 await host.waitForFunction(() => document.querySelector("#roomCode")?.textContent !== "-----", null, { timeout: 30000 });

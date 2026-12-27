@@ -14,6 +14,7 @@ const lobbyStatus = $<HTMLDivElement>("lobbyStatus");
 const soloRow = $<HTMLDivElement>("soloRow");
 const lobbyDivider = $<HTMLDivElement>("lobbyDivider");
 const lobbyOnline = $<HTMLDivElement>("lobbyOnline");
+const onlineDetails = $<HTMLDetailsElement>("onlineDetails");
 const soloBtn = $<HTMLButtonElement>("soloBtn");
 const createBtn = $<HTMLButtonElement>("createBtn");
 const joinBtn = $<HTMLButtonElement>("joinBtn");
@@ -33,6 +34,9 @@ const netMode = $<HTMLDivElement>("netMode");
 const params = new URLSearchParams(window.location.search);
 const autoSolo = params.has("solo");
 const autoJoinCode = params.get("room");
+// Keep old invite links and network tests usable without making the experimental
+// online controls the default lobby experience.
+const openOnlineFromQuery = Boolean(autoJoinCode) || params.has("online") || params.has("ably");
 
 let socket: GameSocket | null = null;
 let activeGame: Phaser.Game | null = null;
@@ -79,6 +83,7 @@ function updateLobbyUi(): void {
   soloRow.hidden = inRoom;
   lobbyDivider.hidden = inRoom;
   lobbyOnline.hidden = inRoom;
+  if (inRoom || openOnlineFromQuery) onlineDetails.open = true;
 
   createBtn.disabled = !isConnected();
   joinBtn.disabled = !isConnected();
@@ -242,7 +247,7 @@ function connectSocket(): void {
   });
 
   socket.on("connect_error", () => {
-    setStatus("无法连接房间服务器。先玩 30 秒练习也可以。", "error");
+    setStatus("房间服务器连接失败；单人模式不受影响。", "error");
     updateLobbyUi();
   });
 

@@ -36,7 +36,7 @@ async function open(page, url) {
   throw last;
 }
 
-await open(host, `${BASE}/`);
+await open(host, `${BASE}/?online=1`);
 await host.waitForFunction(() => document.querySelector("#lobbyStatus")?.textContent?.includes("已连接"), null, { timeout: 30000 });
 await host.click("#createBtn");
 await host.waitForFunction(() => document.querySelector("#roomCode")?.textContent !== "-----", null, { timeout: 30000 });

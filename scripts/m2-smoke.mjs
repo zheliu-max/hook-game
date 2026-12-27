@@ -6,6 +6,7 @@ const BASE = process.env.BASE_URL ?? "http://127.0.0.1:8788";
 const GUEST_BASE = process.env.GUEST_BASE_URL ?? BASE;
 const ABLY_MODE = process.env.ABLY_MODE === "1";
 const ABLY_OFF_QUERY = ABLY_MODE ? "" : "ably=0";
+const HOST_QUERY = ["online=1", ABLY_OFF_QUERY].filter(Boolean).join("&");
 
 const launchArgs = [
   "--use-angle=swiftshader",
@@ -29,7 +30,7 @@ for (const [name, page] of [["host", host], ["guest", guest]]) {
   });
 }
 
-await host.goto(`${BASE}/?${ABLY_OFF_QUERY}`, { waitUntil: "domcontentloaded", timeout: 45000 });
+await host.goto(`${BASE}/?${HOST_QUERY}`, { waitUntil: "domcontentloaded", timeout: 45000 });
 await host.waitForFunction(() => document.querySelector("#lobbyStatus")?.textContent?.includes("已连接"), null, { timeout: 30000 });
 await host.click("#createBtn");
 await host.waitForFunction(() => document.querySelector("#roomCode")?.textContent !== "-----", null, { timeout: 30000 });
