@@ -293,7 +293,10 @@ function updateNetModeUi(): void {
     netMode.textContent = label;
     netMode.dataset.mode = mode;
   } else {
-    netMode.textContent = "云端中继";
+    netMode.textContent =
+      socket.relayRttMs !== null
+        ? `云端中继 · ${Math.round(socket.relayRttMs)}ms`
+        : "云端中继";
     netMode.dataset.mode = transport;
   }
 }

@@ -75,13 +75,22 @@ function check(name, ok, detail) {
 // 0. Connection path detection: a local or LAN test should select a direct pair.
 await host.waitForFunction(() => window.__hookDebug().icePath !== "none", null, { timeout: 5000 }).catch(() => {});
 await guest.waitForFunction(() => window.__hookDebug().icePath !== "none", null, { timeout: 5000 }).catch(() => {});
+await host.waitForFunction(() => window.__hookDebug().relayRttMs !== null, null, { timeout: 5000 }).catch(() => {});
+await guest.waitForFunction(() => window.__hookDebug().relayRttMs !== null, null, { timeout: 5000 }).catch(() => {});
 const pathInfo = {
   host: (await debug(host)).icePath,
   guest: (await debug(guest)).icePath,
   hostRttMs: (await debug(host)).rttMs,
   guestRttMs: (await debug(guest)).rttMs,
+  hostRelayRttMs: (await debug(host)).relayRttMs,
+  guestRelayRttMs: (await debug(guest)).relayRttMs,
 };
 check("WebRTC path is detected as direct", pathInfo.host === "direct" && pathInfo.guest === "direct", pathInfo);
+check(
+  "room WebSocket ping RTT is measured",
+  typeof pathInfo.hostRelayRttMs === "number" && typeof pathInfo.guestRelayRttMs === "number",
+  { hostRelayRttMs: pathInfo.hostRelayRttMs, guestRelayRttMs: pathInfo.guestRelayRttMs },
+);
 await guest.waitForFunction(
   () => document.querySelector("#netMode")?.textContent?.includes("P2P 直连"),
   null,

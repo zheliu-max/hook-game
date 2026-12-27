@@ -25,6 +25,7 @@ export class GameSocket {
   id: string | null = null;
   connectionPath: "direct" | "turn" | "none" = "none";
   rttMs: number | null = null;
+  relayRttMs: number | null = null;
   lastSnapshotAt: number | null = null;
 
   private ws: WebSocket | null = null;
@@ -44,6 +45,10 @@ export class GameSocket {
   private peerPromise: Promise<RTCPeerConnection> | null = null;
   private iceServersPromise: Promise<RTCIceServer[]> | null = null;
   private pathTimer: number | null = null;
+  private relayPingTimer: number | null = null;
+  private slowTurnSamples = 0;
+  private readonly allowRelayFallback =
+    new URLSearchParams(window.location.search).get("relayFallback") === "1";
 
   constructor() {
     this.connectTimer = window.setTimeout(() => this.connect(), 0);
@@ -55,6 +60,45 @@ export class GameSocket {
     return this.stateChannel?.readyState === "open" && this.inputChannel?.readyState === "open"
       ? "p2p"
       : "relay";
+  }
+
+  private startRelayPing(): void {
+    this.pingRelay();
+    if (this.relayPingTimer !== null) return;
+    this.relayPingTimer = window.setInterval(() => this.pingRelay(), 2000);
+  }
+
+  private pingRelay(): void {
+    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const started = performance.now();
+    this.emit("ping", (result: any) => {
+      if (!result?.ok) return;
+      const sample = performance.now() - started;
+      this.relayRttMs =
+        this.relayRttMs === null ? sample : this.relayRttMs + (sample - this.relayRttMs) * 0.35;
+      this.maybePreferRelay();
+    });
+  }
+
+  private maybePreferRelay(): void {
+    if (!this.allowRelayFallback) return;
+    if (this.transport !== "p2p" || this.connectionPath !== "turn") {
+      this.slowTurnSamples = 0;
+      return;
+    }
+    if (this.rttMs === null || this.relayRttMs === null) return;
+    // Cloudflare TURN for mainland-China ISPs often routes through the US.
+    // If the room WebSocket path is clearly faster, fall back to it instead of
+    // keeping a 300ms+ TURN relay for the sake of a green badge.
+    if (this.rttMs > 180 && this.relayRttMs + 40 < this.rttMs) {
+      this.slowTurnSamples += 1;
+      if (this.slowTurnSamples >= 2 && this.peer) {
+        this.closePeer();
+        this.slowTurnSamples = 0;
+      }
+    } else {
+      this.slowTurnSamples = 0;
+    }
   }
 
   private startPathTracking(): void {
@@ -103,6 +147,7 @@ export class GameSocket {
       ) {
         this.rttMs = Math.max(0, ((pair.totalRoundTripTime as number) / (pair.responsesReceived as number)) * 1000);
       }
+      this.maybePreferRelay();
     } catch {
       // getStats is diagnostic only; a failure must not disturb the connection.
     }
@@ -156,6 +201,12 @@ export class GameSocket {
     this.closed = true;
     if (this.connectTimer !== null) window.clearTimeout(this.connectTimer);
     if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+    if (this.relayPingTimer !== null) {
+      window.clearInterval(this.relayPingTimer);
+      this.relayPingTimer = null;
+    }
+    this.relayRttMs = null;
+    this.lastSnapshotAt = null;
     this.failPendingAcks();
     this.closePeer();
     this.ws?.close();
@@ -402,6 +453,7 @@ export class GameSocket {
     this.connectionPath = "none";
     this.rttMs = null;
     this.lastSnapshotAt = null;
+    this.slowTurnSamples = 0;
     try {
       state?.close();
     } catch {
@@ -449,6 +501,7 @@ export class GameSocket {
       if (message.type === "hello") {
         this.id = typeof message.id === "string" ? message.id : null;
         this.connected = true;
+        this.startRelayPing();
         this.dispatch("connect", undefined);
       } else if (message.type === "ack") {
         const pending = this.pending.get(message.id);

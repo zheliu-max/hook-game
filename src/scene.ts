@@ -3103,6 +3103,7 @@ export class GrayboxScene extends Phaser.Scene {
       transport: this.context.socket?.transport ?? "none",
       icePath: this.context.socket?.connectionPath ?? "none",
       rttMs: this.context.socket?.rttMs ?? null,
+      relayRttMs: this.context.socket?.relayRttMs ?? null,
       interpolationUnderruns: this.interpolationUnderruns,
       player: {
         x: local.x,

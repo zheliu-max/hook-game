@@ -92,6 +92,9 @@ export class RoomHub extends DurableObject {
         case "startGame":
           response = await this.handleStartGame(ws);
           break;
+        case "ping":
+          response = { ok: true, t: Date.now() };
+          break;
         case "hostSnapshot":
           await this.handleHostSnapshot(ws, msg.data);
           break;
